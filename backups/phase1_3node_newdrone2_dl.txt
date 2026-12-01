@@ -1,0 +1,5 @@
+uplink RTCM 5 B/s broadcast, downlink 200 B/s per drone, 30s
+  drone 1: RTCM received 0/1 =   0.0%   telemetry at base 157/158 =  99.4%
+  drone 2: RTCM received 0/1 =   0.0%   telemetry at base 149/158 =  94.3%
+  drone 1 lost telem at t(s): [0.0]
+  drone 2 lost telem at t(s): [4.8, 5.3, 14.1, 15.8, 19.2, 20.1, 24.3, 24.5, 29.6]

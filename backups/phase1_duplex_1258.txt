@@ -1,0 +1,12 @@
+--- up/down B/s: 400 200
+up      400 B/s: 34/34 packets = 100.0%
+down    200 B/s: 17/17 packets = 100.0%
+--- up/down B/s: 800 200
+up      800 B/s: 67/67 packets = 100.0%
+down    200 B/s: 17/17 packets = 100.0%
+--- up/down B/s: 800 600
+up      800 B/s: 66/67 packets = 98.5%
+down    600 B/s: 50/50 packets = 100.0%
+--- up/down B/s: 1000 800
+up     1000 B/s: 83/84 packets = 98.8%
+down    800 B/s: 67/67 packets = 100.0%

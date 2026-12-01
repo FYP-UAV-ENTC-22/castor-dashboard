@@ -1,0 +1,55 @@
+–—V‚‚‚‚
+Ñµ½‘•õ0000 atrdy=0000 rts=0000
+
+[DBG B1 before radio_init] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+[DBG] R1 configured
+[DBG] R2 fhop done
+[DBG] R3 tdm_init done
+
+[DBG B2 after radio_init] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG B3 enter loop] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000
+
+[DBG L] cap=0001 txidle=0001 ES0=0001 EA=0001 TI0=0000 txcnt=0000 txovf=0000 atmode=0000 atrdy=0000 rts=0000

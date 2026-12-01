@@ -1,0 +1,104 @@
+Exception in thread Thread-3 (sender):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+Exception in thread Thread-5 (sender):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/mugesram/sik-swarm/tools/swarm_test.py", line 18, in sender
+    self._target(*self._args, **self._kwargs)
+  File "/home/mugesram/sik-swarm/tools/swarm_test.py", line 18, in sender
+    else: conn.mav.gps_raw_int_send(int(time.time()*1e6), 6, 0, 0, 0, 0, 0, 0, 12)   # ~38 B on air
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: MAVLink.gps_raw_int_send() missing 1 required positional argument: 'satellites_visible'
+    else: conn.mav.gps_raw_int_send(int(time.time()*1e6), 6, 0, 0, 0, 0, 0, 0, 12)   # ~38 B on air
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: MAVLink.gps_raw_int_send() missing 1 required positional argument: 'satellites_visible'
+uplink RTCM 600 B/s broadcast, downlink 150 B/s per drone, 20s
+Traceback (most recent call last):
+  File "/home/mugesram/sik-swarm/tools/swarm_test.py", line 39, in <module>
+    f"telemetry at base {got_down[i+1]}/{sent[f'd{i+1}']} = {100*got_down[i+1]/sent[f'd{i+1}']:5.1f}%")
+                                         ~~~~^^^^^^^^^^^
+KeyError: 'd1'
+Exception in thread Thread-3 (sender):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+Exception in thread Thread-5 (sender):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/mugesram/sik-swarm/tools/swarm_test.py", line 18, in sender
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    else: conn.mav.gps_raw_int_send(int(time.time()*1e6), 6, 0, 0, 0, 0, 0, 0, 12)   # ~38 B on air
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: MAVLink.gps_raw_int_send() missing 1 required positional argument: 'satellites_visible'
+    self._target(*self._args, **self._kwargs)
+  File "/home/mugesram/sik-swarm/tools/swarm_test.py", line 18, in sender
+    else: conn.mav.gps_raw_int_send(int(time.time()*1e6), 6, 0, 0, 0, 0, 0, 0, 12)   # ~38 B on air
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: MAVLink.gps_raw_int_send() missing 1 required positional argument: 'satellites_visible'
+uplink RTCM 800 B/s broadcast, downlink 200 B/s per drone, 20s
+Traceback (most recent call last):
+  File "/home/mugesram/sik-swarm/tools/swarm_test.py", line 39, in <module>
+    f"telemetry at base {got_down[i+1]}/{sent[f'd{i+1}']} = {100*got_down[i+1]/sent[f'd{i+1}']:5.1f}%")
+                                         ~~~~^^^^^^^^^^^
+KeyError: 'd1'
+Exception in thread Thread-3 (sender):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+Exception in thread Thread-5 (sender):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self._target(*self._args, **self._kwargs)
+  File "/home/mugesram/sik-swarm/tools/swarm_test.py", line 18, in sender
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/mugesram/sik-swarm/tools/swarm_test.py", line 18, in sender
+    else: conn.mav.gps_raw_int_send(int(time.time()*1e6), 6, 0, 0, 0, 0, 0, 0, 12)   # ~38 B on air
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: MAVLink.gps_raw_int_send() missing 1 required positional argument: 'satellites_visible'
+    else: conn.mav.gps_raw_int_send(int(time.time()*1e6), 6, 0, 0, 0, 0, 0, 0, 12)   # ~38 B on air
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: MAVLink.gps_raw_int_send() missing 1 required positional argument: 'satellites_visible'
+uplink RTCM 800 B/s broadcast, downlink 300 B/s per drone, 20s
+Traceback (most recent call last):
+  File "/home/mugesram/sik-swarm/tools/swarm_test.py", line 39, in <module>
+    f"telemetry at base {got_down[i+1]}/{sent[f'd{i+1}']} = {100*got_down[i+1]/sent[f'd{i+1}']:5.1f}%")
+                                         ~~~~^^^^^^^^^^^
+KeyError: 'd1'
+Exception in thread Thread-3 (sender):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+Exception in thread Thread-5 (sender):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/home/mugesram/sik-swarm/tools/swarm_test.py", line 18, in sender
+    self._target(*self._args, **self._kwargs)
+  File "/home/mugesram/sik-swarm/tools/swarm_test.py", line 18, in sender
+    else: conn.mav.gps_raw_int_send(int(time.time()*1e6), 6, 0, 0, 0, 0, 0, 0, 12)   # ~38 B on air
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: MAVLink.gps_raw_int_send() missing 1 required positional argument: 'satellites_visible'
+    else: conn.mav.gps_raw_int_send(int(time.time()*1e6), 6, 0, 0, 0, 0, 0, 0, 12)   # ~38 B on air
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: MAVLink.gps_raw_int_send() missing 1 required positional argument: 'satellites_visible'
+uplink RTCM 1000 B/s broadcast, downlink 300 B/s per drone, 20s
+Traceback (most recent call last):
+  File "/home/mugesram/sik-swarm/tools/swarm_test.py", line 39, in <module>
+    f"telemetry at base {got_down[i+1]}/{sent[f'd{i+1}']} = {100*got_down[i+1]/sent[f'd{i+1}']:5.1f}%")
+                                         ~~~~^^^^^^^^^^^
+KeyError: 'd1'

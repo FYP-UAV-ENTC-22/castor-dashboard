@@ -1,0 +1,5 @@
+# swarm telemetry on TELEM1 (/dev/ttyS5), MAV_0_MODE=Custom. HEARTBEAT/STATUSTEXT always sent.
+mavlink stream -d /dev/ttyS5 -s SYS_STATUS -r 1
+mavlink stream -d /dev/ttyS5 -s GPS_RAW_INT -r 1
+mavlink stream -d /dev/ttyS5 -s GLOBAL_POSITION_INT -r 2
+mavlink stream -d /dev/ttyS5 -s EXTENDED_SYS_STATE -r 0.5

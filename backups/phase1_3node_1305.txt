@@ -1,0 +1,12 @@
+uplink RTCM 600 B/s broadcast, downlink 150 B/s per drone, 20s
+  drone 1: RTCM received 60/67 =  89.6%   telemetry at base 73/79 =  92.4%
+  drone 2: RTCM received 60/67 =  89.6%   telemetry at base 69/79 =  87.3%
+uplink RTCM 800 B/s broadcast, downlink 200 B/s per drone, 20s
+  drone 1: RTCM received 83/89 =  93.3%   telemetry at base 95/106 =  89.6%
+  drone 2: RTCM received 83/89 =  93.3%   telemetry at base 95/106 =  89.6%
+uplink RTCM 800 B/s broadcast, downlink 300 B/s per drone, 20s
+  drone 1: RTCM received 78/89 =  87.6%   telemetry at base 128/158 =  81.0%
+  drone 2: RTCM received 78/89 =  87.6%   telemetry at base 130/158 =  82.3%
+uplink RTCM 1000 B/s broadcast, downlink 300 B/s per drone, 20s
+  drone 1: RTCM received 102/112 =  91.1%   telemetry at base 146/158 =  92.4%
+  drone 2: RTCM received 102/112 =  91.1%   telemetry at base 140/158 =  88.6%

@@ -1,0 +1,18 @@
+=== uplink only
+uplink RTCM 800 B/s broadcast, downlink 5 B/s per drone, 30s
+  drone 1: RTCM received 134/134 = 100.0%   telemetry at base 4/4 = 100.0%
+  drone 2: RTCM received 134/134 = 100.0%   telemetry at base 4/4 = 100.0%
+=== downlink only
+uplink RTCM 5 B/s broadcast, downlink 200 B/s per drone, 30s
+  drone 1: RTCM received 1/1 = 100.0%   telemetry at base 152/158 =  96.2%
+  drone 2: RTCM received 1/1 = 100.0%   telemetry at base 152/158 =  96.2%
+  drone 1 lost telem at t(s): [4.0, 9.1, 14.2, 19.4, 20.3, 25.5]
+  drone 2 lost telem at t(s): [4.0, 9.1, 14.2, 19.4, 20.3, 25.5]
+=== both, planned load
+uplink RTCM 800 B/s broadcast, downlink 200 B/s per drone, 40s
+  drone 1: RTCM received 178/178 = 100.0%   telemetry at base 202/211 =  95.7%
+  drone 2: RTCM received 178/178 = 100.0%   telemetry at base 202/211 =  95.7%
+  drone 1 lost RTCM at t(s): []
+  drone 1 lost telem at t(s): [3.2, 4.2, 8.4, 9.3, 14.4, 19.6, 24.7, 29.8, 35.0]
+  drone 2 lost RTCM at t(s): []
+  drone 2 lost telem at t(s): [3.2, 4.2, 8.4, 9.3, 14.4, 19.6, 24.7, 29.8, 35.0]
