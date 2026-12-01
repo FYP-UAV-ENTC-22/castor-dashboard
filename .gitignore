@@ -1,0 +1,5 @@
+upstream/
+__pycache__/
+*.pyc
+firmware/multisik/Firmware/obj/
+firmware/multisik/Firmware/dst/

@@ -1,0 +1,134 @@
+From cdf92c9d32cf66eb565ade034b7ec7c80ed02b39 Mon Sep 17 00:00:00 2001
+From: mugesram <noreply@local>
+Date: Fri, 27 Nov 2026 14:54:39 +0530
+Subject: [PATCH 4/5] Add BASEWIN=<pct> option: longer TDM window for slot 0
+ (base).
+
+All nodes derive the slot index from nodeTransmitSeq, so they agree; width
+capped at 0x1FFF (13-bit trailer.window) and the regulatory max. Uses the
+current window width for the silence/stats/yield checks.
+Swarm build: NOYIELD=1 BASEWIN=160 -> base 8182 ticks vs 5114.
+NODECOUNT 5, 2 drones x 200 B/s telemetry: RTCM limit ~850 -> ~1150 B/s
+(1000 B/s: 98.8-99.4%, was 43.7%).
+---
+ MultiSiK/Firmware/radio/product.mk |  3 +++
+ MultiSiK/Firmware/radio/tdm.c      | 29 +++++++++++++++++++++++++----
+ 2 files changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/MultiSiK/Firmware/radio/product.mk b/MultiSiK/Firmware/radio/product.mk
+index 86c0194..70267f6 100644
+--- a/MultiSiK/Firmware/radio/product.mk
++++ b/MultiSiK/Firmware/radio/product.mk
+@@ -34,6 +34,9 @@ PRODUCT		 =	radio~$(BOARD)
+ PRODUCT_DIR	:=	$(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))
+ 
+ CFLAGS		+=	-DAPP_VERSION_HIGH=$(VERSION_MAJOR) -DAPP_VERSION_LOW=$(VERSION_MINOR)
++ifneq ($(BASEWIN),)
++CFLAGS		+=	-DBASE_WINDOW_PCT=$(BASEWIN)
++endif
+ ifeq ($(NOYIELD),1)
+ CFLAGS		+=	-DUSE_TICK_YIELD=0
+ endif
+diff --git a/MultiSiK/Firmware/radio/tdm.c b/MultiSiK/Firmware/radio/tdm.c
+index 2b16637..74fd650 100644
+--- a/MultiSiK/Firmware/radio/tdm.c
++++ b/MultiSiK/Firmware/radio/tdm.c
+@@ -59,6 +59,13 @@ __pdata static uint16_t tdm_state_remaining;
+ /// This is enough to hold at least 3 packets and is based
+ /// on the configured air data rate.
+ __pdata static uint16_t tx_window_width;
++// swarm: slot 0 (base) may get a longer window so the RTCM broadcast has headroom.
++// All nodes derive the slot index from nodeTransmitSeq, so they agree on the timing.
++#ifndef BASE_WINDOW_PCT
++#define BASE_WINDOW_PCT 100
++#endif
++__pdata static uint16_t tx_base_window_width;
++__pdata static uint16_t cur_window_width;	// width of the window we are currently in
+ __pdata static uint16_t tx_sync_width;
+ 
+ /// the maximum data packet size we can fit
+@@ -226,6 +233,8 @@ static uint16_t flight_time_estimate(__pdata uint8_t packet_len)
+ static void
+ tdm_state_update(__pdata uint16_t tdelta)
+ {
++	__pdata uint16_t slot;
++
+ 	// update the amount of time we are waiting for a preamble
+ 	// to turn into a real packet
+ 	if (tdelta > transmit_wait) {
+@@ -236,6 +245,9 @@ tdm_state_update(__pdata uint16_t tdelta)
+ 
+ 	// have we passed the next transition point?
+ 	while (tdelta >= tdm_state_remaining) {
++		// slot index of the window we are entering (0 = base); computed before
++		// nodeTransmitSeq is advanced below
++		slot = nodeTransmitSeq % nodeCount;
+ #ifdef WATCH_DOG_ENABLE
+ 		// Tickle Watchdog
+ 		PCA0CPH5 = 0;
+@@ -268,11 +280,12 @@ tdm_state_update(__pdata uint16_t tdelta)
+ 		if (tdm_state == TDM_SYNC)
+ 			tdm_state_remaining = tx_sync_width;
+ 		else {
+-			tdm_state_remaining = tx_window_width;
++			tdm_state_remaining = (slot == BASE_NODEID) ? tx_base_window_width : tx_window_width;
+ 			// change frequency when finishing transmitting or reciving
+ 			fhop_window_change();
+ 		}
+ 		
++		cur_window_width = tdm_state_remaining;
+ 		radio_receiver_on();
+ 
+ 		if (num_fh_channels > 1) {
+@@ -718,7 +731,7 @@ tdm_serial_loop(void)
+ 		last_t = tnow;
+ 
+ 		// wait for the silence period to expire, to allow radio's to switch channel
+-		if( (tdm_state_remaining > tx_window_width-silence_period) ||
++		if( (tdm_state_remaining > cur_window_width-silence_period) ||
+ 		    (tdm_state == TDM_SYNC && tdm_state_remaining > tx_sync_width-silence_period))
+ 		{
+ 			continue;
+@@ -848,7 +861,7 @@ tdm_serial_loop(void)
+ 		if(serial_read_available() > 0 && transmit_yield && tdm_state == TDM_RECEIVE)
+ 		{
+ 			// if more than 1/4 of the slot is passed it wouldn't be worth transmitting in this slot
+-			if(tdm_state_remaining < tx_window_width/4) {
++			if(tdm_state_remaining < cur_window_width/4) {
+ 				continue;
+ 			}
+ 			
+@@ -898,7 +911,7 @@ tdm_serial_loop(void)
+ 		// Do we need to send a stats packet
+ 			&& statistics_transmit_stats < (nodeCount-1) && nodeId < MAX_NODE_RSSI_STATS 
+ 		// Yeild at the start of our time period to allow better data throughput
+-			&& tdm_state_remaining < (tx_window_width-packet_latency*2)) {
++			&& tdm_state_remaining < (cur_window_width-packet_latency*2)) {
+ 			
+ 			// Catch for Node 0
+ 			if(statistics_transmit_stats == nodeId) {
+@@ -1231,6 +1244,13 @@ tdm_init(void)
+ 	}
+ 	
+ 	tx_window_width = window_width;
++	{
++		__pdata uint32_t bw = ((uint32_t)tx_window_width * BASE_WINDOW_PCT) / 100;
++		if (bw > 0x1FFF) bw = 0x1FFF;			// 13-bit trailer.window
++		if (bw >= REGULATORY_MAX_WINDOW) bw = REGULATORY_MAX_WINDOW;
++		tx_base_window_width = bw;
++	}
++	cur_window_width = tx_window_width;
+ 	
+ 	// Window size of 4 statistic packets
+ 	window_width = 4*(((sizeof(trailer))*(uint32_t)ticks_per_byte)+packet_latency) + silence_period + packet_latency;
+@@ -1285,6 +1305,7 @@ tdm_report_timing(void)
+ {
+ 	printf("[%u] silence_period: %u\n", nodeId, (unsigned)silence_period); delay_msec(1);
+ 	printf("[%u] tx_window_width: %u\n", nodeId, (unsigned)tx_window_width); delay_msec(1);
++	printf("[%u] tx_base_window_width: %u\n", nodeId, (unsigned)tx_base_window_width); delay_msec(1);
+ 	printf("[%u] max_data_packet_length: %u\n", nodeId, (unsigned)max_data_packet_length); delay_msec(1);
+ }
+ 
+-- 
+2.43.0
+

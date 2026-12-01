@@ -1,0 +1,212 @@
+From c43cb1bbbe73c67c6b2b5badbc8cce52f2799057 Mon Sep 17 00:00:00 2001
+From: mugesram <noreply@local>
+Date: Fri, 27 Nov 2026 12:55:39 +0530
+Subject: [PATCH 2/5] Fix param_load rogue writes past parameter_values (loop
+ used sizeof bytes, not PARAM_MAX); same fix as stock SiK 4d436d6.
+
+Symptom with sdcc 4.2: after AT&W, boot overwrote printf 'capture' flag -> all
+serial output (AT replies, OK) silently captured; radio looked frozen.
+Adds optional DEBUG_BOOT build (make DEBUG_BOOT=1): raw-UART status markers and
+'!' escape window at boot.
+---
+ MultiSiK/Firmware/radio/main.c       | 35 +++++++++++++++++++++++++-
+ MultiSiK/Firmware/radio/parameters.c |  2 +-
+ MultiSiK/Firmware/radio/printfl.c    |  4 +++
+ MultiSiK/Firmware/radio/product.mk   |  3 +++
+ MultiSiK/Firmware/radio/radio.h      |  4 +++
+ MultiSiK/Firmware/radio/serial.c     | 37 ++++++++++++++++++++++++++++
+ MultiSiK/Firmware/radio/tdm.c        |  9 +++++++
+ 7 files changed, 92 insertions(+), 2 deletions(-)
+
+diff --git a/MultiSiK/Firmware/radio/main.c b/MultiSiK/Firmware/radio/main.c
+index 0d2212d..f9eab4b 100644
+--- a/MultiSiK/Firmware/radio/main.c
++++ b/MultiSiK/Firmware/radio/main.c
+@@ -127,8 +127,30 @@ main(void) __nonbanked
+   // UART - set the configured speed
+   serial_init(param_get(PARAM_SERIAL_SPEED));
+ 
++#ifdef DEBUG_BOOT
++  // swarm debug: 2 s escape window. Send '!' over USB to boot as node 1
++  // (RAM only, saved params untouched) so a bad saved config is recoverable
++  // without the CTS jumper. Plus boot progress markers.
++  {
++    __pdata uint8_t n;
++    dbg_status("B0 serial up");
++    for (n = 0; n < 200; n++) {
++      delay_msec(10);
++      if (serial_read_available() && serial_read() == '!') {
++        param_set(PARAM_NODEID, 1);
++        dbg_puts("[DBG] ESCAPE node1\n");
++        break;
++      }
++    }
++  }
++  dbg_status("B1 before radio_init");
++#endif
++
+   // do radio initialisation
+   radio_init();
++#ifdef DEBUG_BOOT
++  dbg_status("B2 after radio_init");
++#endif
+     
+ 	// setup boolean features
+ 	feature_mavlink_framing = param_get(PARAM_MAVLINK);
+@@ -160,6 +182,9 @@ main(void) __nonbanked
+   }
+ #endif // INCLUDE_AES
+   
++#ifdef DEBUG_BOOT
++	dbg_status("B3 enter loop");
++#endif
+ 	tdm_serial_loop();
+ }
+ 
+@@ -448,6 +473,9 @@ radio_init(void) __nonbanked
+ 	// report the real air data rate in parameters
+ 	param_set(PARAM_AIR_SPEED, radio_air_rate());
+ 	
++#ifdef DEBUG_BOOT
++	dbg_puts("[DBG] R1 configured\n");
++#endif
+ 	// setup network ID
+ 	radio_set_network_id(param_get(PARAM_NETID));
+ 	
+@@ -476,8 +504,13 @@ radio_init(void) __nonbanked
+ 	
+ 	// initialise frequency hopping system
+ 	fhop_init(param_get(PARAM_NETID));
+-	
++#ifdef DEBUG_BOOT
++	dbg_puts("[DBG] R2 fhop done\n");
++#endif
+ 	// initialise TDM system
+ 	tdm_init();
++#ifdef DEBUG_BOOT
++	dbg_puts("[DBG] R3 tdm_init done\n");
++#endif
+ }
+ 
+diff --git a/MultiSiK/Firmware/radio/parameters.c b/MultiSiK/Firmware/radio/parameters.c
+index f2a5091..33fdb8d 100644
+--- a/MultiSiK/Firmware/radio/parameters.c
++++ b/MultiSiK/Firmware/radio/parameters.c
+@@ -322,7 +322,7 @@ __critical {
+     return false;
+   }
+   
+-  for (i = 0; i < sizeof(parameter_values); i++) {
++  for (i = 0; i < PARAM_MAX; i++) {  // FIX: was sizeof() = 76 bytes -> wrote past array end (same fix as stock SiK 4d436d6)
+     if (!param_check(i, parameter_values[i])) {
+       parameter_values[i] = parameter_info[i].default_value;
+     }
+diff --git a/MultiSiK/Firmware/radio/printfl.c b/MultiSiK/Firmware/radio/printfl.c
+index fc85b81..e3851fd 100644
+--- a/MultiSiK/Firmware/radio/printfl.c
++++ b/MultiSiK/Firmware/radio/printfl.c
+@@ -191,3 +191,7 @@ printfl(const char *fmt, ...) __reentrant __nonbanked
+ 	vprintfl(fmt, ap);
+ }
+ 
++
++#ifdef DEBUG_BOOT
++uint8_t printf_capture_state(void) { return capture ? 1 : 0; }
++#endif
+diff --git a/MultiSiK/Firmware/radio/product.mk b/MultiSiK/Firmware/radio/product.mk
+index 9073aad..99c4d97 100644
+--- a/MultiSiK/Firmware/radio/product.mk
++++ b/MultiSiK/Firmware/radio/product.mk
+@@ -34,6 +34,9 @@ PRODUCT		 =	radio~$(BOARD)
+ PRODUCT_DIR	:=	$(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))
+ 
+ CFLAGS		+=	-DAPP_VERSION_HIGH=$(VERSION_MAJOR) -DAPP_VERSION_LOW=$(VERSION_MINOR)
++ifeq ($(DEBUG_BOOT),1)
++CFLAGS		+=	-DDEBUG_BOOT
++endif
+ CFLAGS		+=	$(CFLAG_MODEL) --opt-code-speed --Werror --std-sdcc99 --fomit-frame-pointer
+ #CFLAGS		+=	--fverbose-asm 
+ PRODUCT_SUPPORT_BANKING = 1
+diff --git a/MultiSiK/Firmware/radio/radio.h b/MultiSiK/Firmware/radio/radio.h
+index ee437e1..a224e02 100644
+--- a/MultiSiK/Firmware/radio/radio.h
++++ b/MultiSiK/Firmware/radio/radio.h
+@@ -114,6 +114,10 @@ extern void	vprintfl(const char * fmt, va_list ap) __reentrant __nonbanked;
+ /// Alternate printf implementation
+ ///
+ extern void	printfl(const char *fmt, ...) __reentrant __nonbanked;
++#ifdef DEBUG_BOOT
++extern void dbg_puts(const char *s);
++extern void dbg_status(const char *tag);
++#endif
+ #define printf(_fmt, args...)	printfl(_fmt, ##args)		///< avoid fighting with the library printf() prototype
+ 
+ /// start a capture of printf data 
+diff --git a/MultiSiK/Firmware/radio/serial.c b/MultiSiK/Firmware/radio/serial.c
+index b04afb6..0beb41d 100644
+--- a/MultiSiK/Firmware/radio/serial.c
++++ b/MultiSiK/Firmware/radio/serial.c
+@@ -519,3 +519,40 @@ void serial_device_set_speed(register uint8_t speed)
+ 	packet_set_serial_speed(speed*125UL);	
+ }
+ 
++
++
++#ifdef DEBUG_BOOT
++// ---- swarm debug: raw polled UART output, bypasses printf/capture and tx_buf ----
++extern uint8_t printf_capture_state(void);
++static void dbg_putc(char c)
++{
++	__bit es = ES0;
++	ES0 = 0;
++	if (!tx_idle) { while (!TI0) ; }   // let an in-flight byte finish
++	TI0 = 0;
++	SBUF0 = c;
++	while (!TI0) ;
++	if (tx_idle) TI0 = 0;              // else leave TI0 set so the ISR keeps draining tx_buf
++	ES0 = es;
++}
++void
++dbg_puts(const char *s)
++{ while (*s) { if (*s == '\n') dbg_putc('\r'); dbg_putc(*s++); } }
++static void dbg_hex(uint16_t v) { __pdata uint8_t i; for (i = 0; i < 4; i++) { uint8_t d = (v >> 12) & 0xF; dbg_putc(d < 10 ? '0' + d : 'A' + d - 10); v <<= 4; } }
++void
++dbg_status(const char *tag)
++{
++	dbg_puts("\n[DBG ");    dbg_puts(tag);
++	dbg_puts("] cap=");     dbg_hex(printf_capture_state());
++	dbg_puts(" txidle=");   dbg_hex(tx_idle);
++	dbg_puts(" ES0=");      dbg_hex(ES0);
++	dbg_puts(" EA=");       dbg_hex(EA);
++	dbg_puts(" TI0=");      dbg_hex(TI0);
++	dbg_puts(" txcnt=");    dbg_hex(BUF_USED(tx));
++	dbg_puts(" txovf=");    dbg_hex(errors.serial_tx_overflow);
++	dbg_puts(" atmode=");   dbg_hex(at_mode_active);
++	dbg_puts(" atrdy=");    dbg_hex(at_cmd_ready);
++	dbg_puts(" rts=");      dbg_hex(feature_rtscts);
++	dbg_puts("\n");
++}
++#endif
+diff --git a/MultiSiK/Firmware/radio/tdm.c b/MultiSiK/Firmware/radio/tdm.c
+index 01cacd5..2b16637 100644
+--- a/MultiSiK/Firmware/radio/tdm.c
++++ b/MultiSiK/Firmware/radio/tdm.c
+@@ -587,6 +587,15 @@ tdm_serial_loop(void)
+ 		PCA0CPH5 = 0;
+ #endif // WATCH_DOG_ENABLE
+ 		
++#ifdef DEBUG_BOOT
++		{
++			static __pdata uint16_t dbg_iter = 0;
++			if (dbg_iter < 3 || (dbg_iter & 0x3FFF) == 0) {
++				dbg_status("L");
++			}
++			dbg_iter++;
++		}
++#endif
+ 		// give the AT command processor a chance to handle a command
+ 		at_command();
+ 
+-- 
+2.43.0
+

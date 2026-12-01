@@ -1,0 +1,62 @@
+From b9c2d4ff08e0a1ddf4a4c007bb2604002e820b85 Mon Sep 17 00:00:00 2001
+From: mugesram <noreply@local>
+Date: Fri, 27 Nov 2026 17:32:06 +0530
+Subject: [PATCH 5/5] Add NOUNLOCKRESET=1 option: disable self-reset after
+ losing sync.
+
+On a drone the radio CTS pin (bootloader strap) is wired to the autopilot's
+RTS, which PX4 holds low with flow control off; the 30 s self-reset then left
+the radio stuck in the bootloader. Swarm v2: NOYIELD=1 BASEWIN=160 NOUNLOCKRESET=1.
+---
+ MultiSiK/Firmware/radio/product.mk | 3 +++
+ MultiSiK/Firmware/radio/tdm.c      | 2 +-
+ MultiSiK/Firmware/radio/tdm.h      | 5 +++++
+ 3 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/MultiSiK/Firmware/radio/product.mk b/MultiSiK/Firmware/radio/product.mk
+index 70267f6..8139605 100644
+--- a/MultiSiK/Firmware/radio/product.mk
++++ b/MultiSiK/Firmware/radio/product.mk
+@@ -37,6 +37,9 @@ CFLAGS		+=	-DAPP_VERSION_HIGH=$(VERSION_MAJOR) -DAPP_VERSION_LOW=$(VERSION_MINOR
+ ifneq ($(BASEWIN),)
+ CFLAGS		+=	-DBASE_WINDOW_PCT=$(BASEWIN)
+ endif
++ifeq ($(NOUNLOCKRESET),1)
++CFLAGS		+=	-DUNLOCK_RESET_SEC=0
++endif
+ ifeq ($(NOYIELD),1)
+ CFLAGS		+=	-DUSE_TICK_YIELD=0
+ endif
+diff --git a/MultiSiK/Firmware/radio/tdm.c b/MultiSiK/Firmware/radio/tdm.c
+index 74fd650..bf07e3a 100644
+--- a/MultiSiK/Firmware/radio/tdm.c
++++ b/MultiSiK/Firmware/radio/tdm.c
+@@ -490,7 +490,7 @@ link_update(void)
+ 			radio_set_channel(fhop_sync_channel());
+ 		}
+     
+-#ifdef UNLOCK_RESET_SEC
++#if defined(UNLOCK_RESET_SEC) && (UNLOCK_RESET_SEC > 0)
+     // Everything is broken :(
+     if (unlock_count > UNLOCK_RESET_SEC) {
+       // Reset the device using sofware reset
+diff --git a/MultiSiK/Firmware/radio/tdm.h b/MultiSiK/Firmware/radio/tdm.h
+index b0796fe..2a93fe1 100644
+--- a/MultiSiK/Firmware/radio/tdm.h
++++ b/MultiSiK/Firmware/radio/tdm.h
+@@ -52,7 +52,12 @@
+ //#define TDM_ACTIVITY_LOGIC
+ 
+ // Time in seconds to reset the node if in sync mode
++// Self-reset after losing sync for UNLOCK_RESET_SEC link_update ticks (0.5 s each).
++// Swarm build sets 0 (disabled): on a drone the radio's CTS (= bootloader strap) is wired to the
++// autopilot's RTS, which may be held low, so a self-reset can leave the radio stuck in the bootloader.
++#ifndef UNLOCK_RESET_SEC
+ #define UNLOCK_RESET_SEC 60
++#endif
+ 
+ // Hard coded for the inital testing, need to figure out how this could be changed on the fly later down the track
+ // Maybe a new command seprate from the AT? Without entering +++ mode? more thought needed
+-- 
+2.43.0
+

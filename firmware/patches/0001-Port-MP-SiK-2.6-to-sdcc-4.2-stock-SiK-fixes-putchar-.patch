@@ -1,0 +1,139 @@
+From 2d7c43edaaba1fbda57744caa1d52c1225aa1876 Mon Sep 17 00:00:00 2001
+From: mugesram <noreply@local>
+Date: Fri, 27 Nov 2026 11:41:14 +0530
+Subject: [PATCH 1/5] Port MP SiK 2.6 to sdcc 4.2 (stock SiK fixes:
+ putchar/puts/ltoa, RAM placement)
+
+---
+ MultiSiK/Firmware/radio/main.c    | 4 ++--
+ MultiSiK/Firmware/radio/mavlink.c | 4 ++--
+ MultiSiK/Firmware/radio/packet.c  | 3 ++-
+ MultiSiK/Firmware/radio/printfl.c | 6 +++---
+ MultiSiK/Firmware/radio/radio.c   | 2 +-
+ MultiSiK/Firmware/radio/radio.h   | 5 +++--
+ MultiSiK/Firmware/radio/tdm.c     | 2 +-
+ 7 files changed, 14 insertions(+), 12 deletions(-)
+
+diff --git a/MultiSiK/Firmware/radio/main.c b/MultiSiK/Firmware/radio/main.c
+index 061cc0e..0d2212d 100644
+--- a/MultiSiK/Firmware/radio/main.c
++++ b/MultiSiK/Firmware/radio/main.c
+@@ -168,10 +168,10 @@ panic(char *fmt, ...) __nonbanked
+ {
+ 	va_list ap;
+ 	
+-	puts("\n**PANIC**");
++	//puts("\n**PANIC**");
+ 	va_start(ap, fmt);
+ 	vprintf(fmt, ap);
+-	puts("");
++	//puts("");
+ 	
+ 	EA = 1;
+ 	ES0 = 1;
+diff --git a/MultiSiK/Firmware/radio/mavlink.c b/MultiSiK/Firmware/radio/mavlink.c
+index 59f29f9..58a6b59 100644
+--- a/MultiSiK/Firmware/radio/mavlink.c
++++ b/MultiSiK/Firmware/radio/mavlink.c
+@@ -58,8 +58,8 @@ static __pdata uint8_t seqnum;
+ static void mavlink_crc(register uint8_t crc_extra)
+ {
+ 	register uint8_t length = pbuf[1];
+-	__pdata uint16_t sum = 0xFFFF;
+-	__pdata uint8_t i, stoplen;
++	__xdata uint16_t sum = 0xFFFF;  // as stock SiK
++	__xdata uint8_t i, stoplen;  // as stock SiK
+ 
+ 	stoplen = length + 6;
+ 
+diff --git a/MultiSiK/Firmware/radio/packet.c b/MultiSiK/Firmware/radio/packet.c
+index f40e4fc..e321260 100644
+--- a/MultiSiK/Firmware/radio/packet.c
++++ b/MultiSiK/Firmware/radio/packet.c
+@@ -136,7 +136,8 @@ int16_t extract_hipri(__pdata uint8_t max_xmit)
+ static 
+ uint8_t mavlink_frame(uint8_t max_xmit, __xdata uint8_t * __pdata buf) __nonbanked
+ {
+-	__data uint16_t slen, offset = 0, high_offset;
++	__data uint16_t slen;  // slen kept fast like stock SiK
++	__pdata uint16_t offset = 0, high_offset;  // moved to pdata to fit sdcc 4.x RAM
+ 
+ 	serial_read_buf(last_sent, mav_pkt_len);
+ 	last_sent_len = mav_pkt_len;
+diff --git a/MultiSiK/Firmware/radio/printfl.c b/MultiSiK/Firmware/radio/printfl.c
+index edebf3c..fc85b81 100644
+--- a/MultiSiK/Firmware/radio/printfl.c
++++ b/MultiSiK/Firmware/radio/printfl.c
+@@ -52,7 +52,7 @@ static __bit string_flag = 0;
+ static __bit char_flag = 0;
+ static __bit unsigned_flag = 0;
+ static char * __data str;
+-static __data long val;
++static __pdata long val;  // as stock SiK
+ 
+ // allow printf() output to be captured to a buffer
+ // for remote AT command control
+@@ -163,9 +163,9 @@ vprintfl(const char * fmt, va_list ap) __reentrant __nonbanked
+ 				char __idata * stri;
+ 
+ 				if (unsigned_flag) {
+-					_ultoa(val, buffer, radix);
++					__ultoa(val, buffer, radix);
+ 				} else {
+-					_ltoa(val, buffer, radix);
++					__ltoa(val, buffer, radix);
+ 				}
+ 				stri = buffer;
+ 				while (*stri) {
+diff --git a/MultiSiK/Firmware/radio/radio.c b/MultiSiK/Firmware/radio/radio.c
+index 642ae0c..22bc0cc 100644
+--- a/MultiSiK/Firmware/radio/radio.c
++++ b/MultiSiK/Firmware/radio/radio.c
+@@ -460,7 +460,7 @@ radio_transmit_golay(uint8_t length, __xdata uint8_t * __pdata buf, __pdata uint
+ {
+ 	__pdata uint16_t crc;
+ 	__xdata uint8_t gin[3];
+-	__data uint8_t elen, rlen;
++	__pdata uint8_t elen, rlen;  // as stock SiK
+ 
+ 	if (length > (sizeof(radio_buffer)/2)-6) {
+ 		debug("golay packet size %u\n", (unsigned)length);
+diff --git a/MultiSiK/Firmware/radio/radio.h b/MultiSiK/Firmware/radio/radio.h
+index fbcd314..ee437e1 100644
+--- a/MultiSiK/Firmware/radio/radio.h
++++ b/MultiSiK/Firmware/radio/radio.h
+@@ -44,7 +44,8 @@
+ 
+ #include <ctype.h>
+ #include <stdint.h>
+-#include <stdio.h>
++//#include <stdio.h>  // sdcc 4.x: conflicts with our putchar (same fix as stock SiK)
++extern void putchar(char c) __reentrant;
+ #include <stdlib.h>
+ #include <stdarg.h>
+ #include <stdbool.h>
+@@ -52,7 +53,7 @@
+ 
+ // the biggest packet length we will allow. To allow for golay
+ // encoding this needs to be a multiple of 6
+-#define MAX_PACKET_LENGTH 252
++#define MAX_PACKET_LENGTH 252U  // U suffix: sdcc 4.x, same as stock SiK
+ 
+ // Turn on TX/RX Debug pins
+ //#define DEBUG_PINS_RADIO_TX_RX // TX P2.0 - RX P2.1
+diff --git a/MultiSiK/Firmware/radio/tdm.c b/MultiSiK/Firmware/radio/tdm.c
+index 9bfea76..01cacd5 100644
+--- a/MultiSiK/Firmware/radio/tdm.c
++++ b/MultiSiK/Firmware/radio/tdm.c
+@@ -115,7 +115,7 @@ __pdata uint16_t transmit_wait;
+ __pdata uint8_t duty_cycle;
+ 
+ /// the average duty cycle we have been transmitting
+-__data static float average_duty_cycle;
++__pdata static float average_duty_cycle;  // was __data; moved like stock SiK to fit sdcc 4.x RAM
+ 
+ /// duty cycle offset due to temperature
+ __pdata uint8_t duty_cycle_offset;
+-- 
+2.43.0
+

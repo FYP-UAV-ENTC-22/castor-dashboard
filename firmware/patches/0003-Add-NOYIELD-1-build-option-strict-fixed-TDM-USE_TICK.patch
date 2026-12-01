@@ -1,0 +1,47 @@
+From d5ae2c19c9bfc7977fd887ca56ec72d07835e2df Mon Sep 17 00:00:00 2001
+From: mugesram <noreply@local>
+Date: Fri, 27 Nov 2026 14:31:25 +0530
+Subject: [PATCH 3/5] Add NOYIELD=1 build option: strict fixed TDM
+ (USE_TICK_YIELD=0).
+
+With yield on, drones' 'interrupt' packets made the base abandon its own
+transmit window -> RTCM broadcast lost (same packets on all drones) under
+duplex load. Strict TDM, 3 nodes, 800 B/s RTCM + 200 B/s/drone telemetry:
+RTCM 100%/100%, telemetry 95.7%/95.7% (periodic ~5 s base-side drop).
+---
+ MultiSiK/Firmware/radio/product.mk | 3 +++
+ MultiSiK/Firmware/radio/tdm.h      | 4 +++-
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/MultiSiK/Firmware/radio/product.mk b/MultiSiK/Firmware/radio/product.mk
+index 99c4d97..86c0194 100644
+--- a/MultiSiK/Firmware/radio/product.mk
++++ b/MultiSiK/Firmware/radio/product.mk
+@@ -34,6 +34,9 @@ PRODUCT		 =	radio~$(BOARD)
+ PRODUCT_DIR	:=	$(patsubst %/,%,$(dir $(lastword $(MAKEFILE_LIST))))
+ 
+ CFLAGS		+=	-DAPP_VERSION_HIGH=$(VERSION_MAJOR) -DAPP_VERSION_LOW=$(VERSION_MINOR)
++ifeq ($(NOYIELD),1)
++CFLAGS		+=	-DUSE_TICK_YIELD=0
++endif
+ ifeq ($(DEBUG_BOOT),1)
+ CFLAGS		+=	-DDEBUG_BOOT
+ endif
+diff --git a/MultiSiK/Firmware/radio/tdm.h b/MultiSiK/Firmware/radio/tdm.h
+index 82ddf64..b0796fe 100644
+--- a/MultiSiK/Firmware/radio/tdm.h
++++ b/MultiSiK/Firmware/radio/tdm.h
+@@ -57,7 +57,9 @@
+ // Hard coded for the inital testing, need to figure out how this could be changed on the fly later down the track
+ // Maybe a new command seprate from the AT? Without entering +++ mode? more thought needed
+ #define BASE_NODEID 0
+-#define USE_TICK_YIELD 1
++#ifndef USE_TICK_YIELD
++#define USE_TICK_YIELD 1   // build with NOYIELD=1 for strict fixed TDM (no slot stealing)
++#endif
+ 
+ #ifdef TDM_SYNC_LOGIC
+ SBIT (TDM_SYNC_PIN, SFR_P2, 2);
+-- 
+2.43.0
+
