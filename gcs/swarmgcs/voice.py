@@ -13,7 +13,7 @@ import time
 CRIT, WARN, INFO = 0, 1, 2
 LEVELS = ["Off", "Critical", "Important", "All"]           # how much is spoken
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MODEL = os.path.join(HERE, "voice", "en_US-ljspeech-medium.onnx")
+MODEL = os.environ.get("CASTOR_VOICE_MODEL") or os.path.join(HERE, "voice", "en_US-ljspeech-medium.onnx")
 
 # kind: (priority, seconds before the same callout may repeat, how long the cause must hold, text for drones)
 KINDS = {
@@ -156,7 +156,8 @@ class Speaker:
 
 def _voice_process():
     os.nice(10)
-    cache = os.path.expanduser("~/.cache/castor_ground/voice")
+    state = os.environ.get("CASTOR_STATE_DIR")
+    cache = os.path.join(state, "dashboard", "cache", "voice") if state else os.path.expanduser("~/.cache/castor_ground/voice")
     os.makedirs(cache, exist_ok=True)
     play, voice = player(), None
     if os.path.exists(MODEL):
