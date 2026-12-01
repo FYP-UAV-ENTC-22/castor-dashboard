@@ -37,6 +37,21 @@ Build the image yourself: `scripts/build_image.sh`, then
 `CASTOR_DASHBOARD_TAG=local scripts/run_dashboard.sh --no-pull`. CI
 (`.github/workflows/image.yml`) publishes `:main` and `:sha-<rev>` on every push to main.
 
+## Fleet page
+
+Watches every CASTOR Pi over SSH, read-only: Wi-Fi, temperature, power, disk, the
+running containers and their image revision, the update gate and the last deploy,
+plus a log view per Pi (all its containers, filter by container or level, search).
+The logs are also kept in `~/.castor/fleet/logs/<name>/<date>.log`.
+
+The hosts come from `~/.castor/fleet/fleet.json`, created on first use with the
+naming convention: drone N is `droneN.local`, user `droneN`, slot N (the same slot
+and colour as on the Fly page); the payload is `payload.local`, slot 4. Add a host
+with an entry like `{"name": "raspberrypi", "user": "endeavor360", "role": "test"}`.
+Host keys are checked under the host's name, so a new network or address needs no
+change. A host whose key is not known yet shows the key's fingerprint and a "Trust
+this key" button.
+
 Native, without Docker:
 
     cd gcs

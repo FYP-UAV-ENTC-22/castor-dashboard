@@ -1,0 +1,48 @@
+import QtQuick
+import QtQuick.Layouts
+import QtQuick.Controls.Basic
+import "."
+Item {
+    id: p
+    property string src: ""
+    property string level: ""
+    function apply() { gcs.fleetFilter(p.src, p.level, find.text) }
+    ColumnLayout { anchors { fill: parent; margins: 8 } spacing: 8
+        RowLayout { Layout.fillWidth: true; Layout.preferredHeight: 392; Layout.maximumHeight: 392; spacing: 8
+            Repeater { model: gcs.fleet
+                FleetCard { required property var modelData; h: modelData; selected: gcs.fleetSel === modelData.name
+                    Layout.fillWidth: true; Layout.fillHeight: true; Layout.preferredWidth: 1
+                    onPicked: { p.src = ""; gcs.fleetSelect(modelData.name); p.apply() } } }
+            Label_ { visible: gcs.fleet.length === 0; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; text: "Looking for the fleet..."; color: T.dim } }
+        Rectangle { Layout.fillWidth: true; Layout.fillHeight: true; color: T.panel; border.color: T.line; radius: 4; clip: true
+            Row { id: bar; x: 12; y: 6; height: 30; spacing: 2
+                Label_ { text: "Log  " + (gcs.fleetHost.title || ""); font.weight: Font.DemiBold; height: 30; width: 104 }
+                Repeater { model: [""].concat((gcs.fleetHost.containers || []).map(x => x.short))
+                    Chip { required property string modelData; text: modelData || "All"; on: p.src === modelData; onClicked: { p.src = modelData; p.apply() } } }
+                Item { width: 16; height: 1 }
+                Repeater { model: [["All levels", ""], ["Warnings", "warn"], ["Errors", "error"]]
+                    Chip { required property var modelData; text: modelData[0]; on: p.level === modelData[1]; onClicked: { p.level = modelData[1]; p.apply() } } } }
+            Row { anchors { right: parent.right; rightMargin: 8; top: bar.top; topMargin: 1 } spacing: 10
+                Label_ { height: 28; color: T.dim; font.pixelSize: 13
+                    text: find.text || p.src || p.level ? gcs.fleetCount + " of " + gcs.fleetTotal : gcs.fleetTotal + " lines" }
+                Field { id: find; width: 200; implicitHeight: 28; placeholderText: "Search the log"; onTextChanged: p.apply() } }
+            ListView { id: list; property bool follow: true
+                anchors { top: bar.bottom; topMargin: 4; left: parent.left; right: parent.right; bottom: foot.top; bottomMargin: 2 } clip: true; model: gcs.fleetLog
+                onCountChanged: if (follow) Qt.callLater(positionViewAtEnd)
+                onHeightChanged: if (follow) Qt.callLater(positionViewAtEnd)
+                onMovementEnded: follow = atYEnd
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded; onPressedChanged: if (!pressed) list.follow = list.atYEnd }
+                boundsBehavior: Flickable.StopAtBounds
+                delegate: Item { id: dl; required property string clock; required property string src; required property string level
+                    required property string state; required property string text; width: list.width; height: 22
+                    Rectangle { width: 3; height: 18; y: 2; x: 4; color: dl.state === "norm" ? "transparent" : T.state(dl.state) }
+                    Label_ { x: 14; height: 22; text: dl.clock; color: T.dim; font.pixelSize: 13 }
+                    Label_ { x: 80; height: 22; width: 96; text: dl.src; color: T.dim; font.pixelSize: 13 }
+                    Label_ { x: 182; height: 22; width: list.width - 196; text: dl.text; font.pixelSize: 13; textFormat: Text.PlainText
+                        color: dl.state === "norm" ? T.text : T.state(dl.state) } } }
+            Label_ { anchors.centerIn: parent; visible: gcs.fleetTotal === 0; color: T.faint
+                text: gcs.fleetHost.containers && gcs.fleetHost.containers.length ? "No log lines yet" : "This Pi runs no CASTOR containers" }
+            Label_ { id: foot; anchors { left: parent.left; right: parent.right; bottom: parent.bottom; leftMargin: 12; bottomMargin: 4 } height: 20
+                text: gcs.fleetSel ? "Kept in " + gcs.fleetDir + "/logs/" + gcs.fleetSel + "/" : ""; color: T.faint; font.pixelSize: 12 } }
+    }
+}

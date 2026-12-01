@@ -1,0 +1,97 @@
+import json
+
+from swarmgcs import fleet
+
+# Real probe output from a drone (2026-12-02), trimmed.
+PROBE_OUT = """host=drone1
+now=1796165175
+uptime=2100
+temp=51250
+throttled=50000
+load=0.21
+mem=3000000 4000000
+disk=41800000 60200000
+wifi=castor-wifi:63
+ip=10.136.96.12
+tag=main
+pin=
+robot=1 drone1
+fc=false
+gate=allow 1796165172 IDLE
+deploy=2026-10-04T11:48:52+05:30 drone1-pi tag=main deploy=9a04d92a7897 zenoh-bridge unchanged
+docker=29.8.2
+c=castor-zenoh-bridge-1|running|Up 31 minutes|ghcr.io/fyp-uav-entc-22/zenoh-bridge-ros2dds:1.10.1||2026-12-01 22:14:20 +0000 UTC
+c=castor-planning-1|running|Up 31 minutes|ghcr.io/fyp-uav-entc-22/castor-planning:main|957c664865de|2026-12-01 22:14:20 +0000 UTC
+c=castor-vehicle-1|running|Up 31 minutes|ghcr.io/fyp-uav-entc-22/castor-vehicle:main|957c664865de|2026-12-01 22:14:20 +0000 UTC
+c=castor-zenoh-config-1|exited|Exited (0) 31 minutes ago|ghcr.io/fyp-uav-entc-22/castor-system:main|957c664865de|2026-12-01 22:14:19 +0000 UTC
+c=castor-localization-1|running|Up 31 minutes|ghcr.io/fyp-uav-entc-22/castor-localization:main|cf39caa8ee7d|2026-12-01 22:14:20 +0000 UTC
+c=castor-system-1|exited|Exited (1) 2 minutes ago|ghcr.io/fyp-uav-entc-22/castor-system:main|957c664865de|2026-12-01 22:14:20 +0000 UTC
+"""
+
+
+def test_probe_and_card():
+    d = fleet.parse_probe(PROBE_OUT)
+    assert [c["short"] for c in d["containers"]] == ["vehicle", "localization", "planning", "system", "zenoh-bridge"]
+    c = fleet.summarize({"name": "drone1"}, d, 240)
+    assert c["wifi"] == "castor-wifi, 63 %" and c["temp"] == "51 °C" and c["tempState"] == "good"
+    assert c["throttled"] == "" and c["throttledPast"] == "under-voltage, throttled"     # 0x50000: earlier, not now
+    assert c["stack"] == "4 of 5 running" and c["stackState"] == "warn" and c["state"] == "warn"
+    assert c["rev"] == "957c664865de, cf39caa8ee7d"
+    assert c["gate"] == "allow, IDLE" and c["gateState"] == "good"
+    assert c["robot"] == "id 1, /drone1" and c["fc"] == "off" and c["tag"] == "main"
+    assert c["deploy"].startswith("2026-10-04 11:48") and "deploy=9a04d92a7897" in c["deploy"]
+
+
+def test_card_edge_cases():
+    base = fleet.parse_probe("now=100\ngate=allow 80 IDLE\ndocker=none\nthrottled=0\ntemp=82000\n")
+    c = fleet.summarize({"name": "x"}, base, 10)
+    assert c["gate"] == "allow, IDLE (20 s old)" and c["gateState"] == "off"          # stale gate never counts
+    assert c["stack"] == "No Docker" and c["throttled"] == "" and c["state"] == "bad"     # 82 °C
+    c = fleet.summarize({"name": "x"}, fleet.parse_probe("docker=29\nthrottled=4\n"), 10)
+    assert c["stack"] == "No CASTOR stack" and c["throttled"] == "throttled now" and c["state"] == "warn"
+
+
+def test_log_lines():
+    s, src, lv, t = fleet.parse_log("castor-system-1 2026-12-01T22:14:31.908977876Z [supervisor-2] [INFO] [1796] [drone1.system.supervisor]: WAIT_COMPONENTS -> IDLE")
+    assert (src, lv) == ("system", "INFO") and t.endswith("-> IDLE") and s.startswith("2026-12-01T22:14:31")
+    z = "castor-zenoh-bridge-1 2026-12-01T22:14:33.407516832Z \x1b[2m2026-12-01T22:14:33.407479Z\x1b[0m \x1b[33m WARN\x1b[0m tokio-rt-worker: Route Pub"
+    _, src, lv, t = fleet.parse_log(z)
+    assert src == "zenoh-bridge" and lv == "WARN" and t.startswith("WARN tokio") and "\x1b" not in t
+    assert fleet.parse_log("castor-vehicle-1 2026-12-01T22:14:28Z [ERROR] [x]: boom")[2] == "ERROR"
+    assert fleet.parse_log("castor-vehicle-1 2026-12-01T22:14:28Z plain line")[2] == ""
+    assert fleet.order_key("2026-12-01T22:14:28.32Z") > fleet.order_key("2026-12-01T22:14:28.3199Z")
+
+
+def test_ssh_errors():
+    assert fleet.ssh_error("Host key verification failed.")[1] == "Host key not trusted yet"
+    assert fleet.ssh_error("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @")[0] == "bad"
+    assert fleet.ssh_error("drone2@drone2.local: Permission denied (publickey,password).")[0] == "bad"
+    assert fleet.ssh_error("ssh: Could not resolve hostname drone9.local: Name or service not known")[1] == "Not found on the network"
+    assert fleet.ssh_error("timed out")[1] == "No answer"
+
+
+def test_inventory(tmp_path):
+    p = tmp_path / "fleet" / "fleet.json"
+    hosts = fleet.inventory(str(p))
+    assert [h["name"] for h in hosts] == ["drone1", "drone2", "drone3", "payload"] and p.exists()
+    assert hosts[1]["host"] == "drone2.local" and hosts[1]["user"] == "drone2" and hosts[1]["title"] == "Drone 2"
+    assert hosts[3]["title"] == "Payload" and hosts[3]["slot"] == 4 and hosts[3]["role"] == "payload"
+    p.write_text(json.dumps({"hosts": [{"name": "raspberrypi", "user": "endeavor360", "role": "test"}]}))
+    h = fleet.inventory(str(p))[0]
+    assert h["host"] == "raspberrypi.local" and h["user"] == "endeavor360" and h["title"] == "Raspberrypi"
+    cmd = fleet.ssh_cmd(h, "true")
+    assert "HostKeyAlias=raspberrypi" in cmd and "StrictHostKeyChecking=yes" in cmd and cmd[-2:] == ["endeavor360@raspberrypi.local", "true"]
+
+
+def test_fleet_log_filter():
+    from swarmgcs.app import FleetLog
+    rows = [("1", "10:00:01", "vehicle", "INFO", "started"), ("2", "10:00:02", "system", "WARN", "gate stale"),
+            ("3", "10:00:03", "system", "ERROR", "Boom"), ("4", "10:00:04", "zenoh-bridge", "", "route")]
+    m = FleetLog()
+    m.reset(rows)
+    assert m.rowCount() == 4
+    m.src = "system"; m.reset(rows); assert m.rowCount() == 2
+    m.level = "error"; m.reset(rows); assert [r[4] for r in m.rows] == ["Boom"]
+    m.src, m.level, m.find = "", "warn", "gate"; m.reset(rows); assert [r[4] for r in m.rows] == ["gate stale"]
+    m.add([("5", "10:00:05", "system", "WARN", "gate stale again"), ("6", "10:00:06", "system", "INFO", "gate ok")])
+    assert m.rowCount() == 2
