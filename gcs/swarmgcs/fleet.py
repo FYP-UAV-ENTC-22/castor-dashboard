@@ -1,14 +1,20 @@
 """Fleet process: watches every CASTOR Pi over SSH and follows its container logs.
 
 Runs beside the link process (its own process, its own pipe to the window), so a slow or dead
-SSH connection can never stall the window or the RTK corrections. Read-only: it never restarts,
-updates or configures anything on a Pi. Deploying comes later, through castor-update and its
-update gate on the Pi.
+SSH connection can never stall the window or the RTK corrections. Read-only, apart from one
+thing done only on a button press: adding this laptop's fleet key to a Pi's authorized_keys. It
+never restarts, updates or configures the stack. Deploying comes later, through castor-update and
+its update gate on the Pi.
 
 Hosts come from fleet.json in the state folder, created on first use with the naming
 convention: drone N is host droneN.local, user droneN, dashboard slot N; the payload is
 payload.local, slot 4. Each host's container logs are kept in a ring for the window and
 appended to <state>/fleet/logs/<name>/<date>.log.
+
+The fleet key (<state>/fleet/ssh/id_ed25519, no passphrase, one per laptop) lets the dashboard
+reach the Pis without the desktop's SSH agent, so it works the same in the container and on
+any laptop. A Pi learns it once, over a connection that already works or with the Pi's
+password, which goes straight to ssh through SSH_ASKPASS and is never stored.
 """
 import calendar
 import collections
@@ -17,6 +23,7 @@ import os
 import re
 import select
 import shlex
+import socket
 import subprocess
 import threading
 import time
@@ -70,16 +77,64 @@ def control_dir():
     return d
 
 
+def host_opts(h):
+    """The host key checked under the host's name (HostKeyAlias), so a new address on a new
+    network needs nothing."""
+    return ["-o", "ConnectTimeout=6", "-o", f"HostKeyAlias={h['name']}", "-o", "StrictHostKeyChecking=yes",
+            "-o", f"UserKnownHostsFile={KNOWN} ~/.ssh/known_hosts", "-o", "LogLevel=ERROR"]
+
+
 def ssh_cmd(h, remote):
-    """ssh with the host key checked under the host's name (HostKeyAlias), so a new address on
-    a new network needs nothing, and one shared connection per host (ControlMaster)."""
-    o = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=5",
-         "-o", "ServerAliveCountMax=2", "-o", f"HostKeyAlias={h['name']}", "-o", "StrictHostKeyChecking=yes",
-         "-o", f"UserKnownHostsFile={KNOWN} ~/.ssh/known_hosts", "-o", "ControlMaster=auto",
-         "-o", f"ControlPath={control_dir()}/%C", "-o", "ControlPersist=60", "-o", "LogLevel=ERROR"]
+    """ssh with keys only (the fleet key, then the agent's) and one shared connection per host
+    (ControlMaster)."""
+    o = ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
+         "-o", "ControlMaster=auto", "-o", f"ControlPath={control_dir()}/%C", "-o", "ControlPersist=60"] + host_opts(h)
     if os.path.exists(KEY):
         o += ["-i", KEY]
     return o + [f"{h['user']}@{h['host']}", remote]
+
+
+def ensure_key(path=KEY):
+    """This laptop's fleet public key line, the key pair created on first use ("" if ssh-keygen
+    fails). The comment names the laptop, so a Pi's key list shows whose key it is."""
+    try:
+        if not os.path.exists(path):
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"castor-dashboard@{socket.gethostname()}",
+                            "-f", path], check=True, capture_output=True, timeout=20)
+        with open(path + ".pub") as f:
+            return f.read().strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def key_check(pub):
+    """A probe line telling whether the Pi already holds the fleet key (matched on the key
+    itself, not its comment)."""
+    k = pub.split()
+    if len(k) < 2:
+        return ""
+    return f"grep -qsF {shlex.quote(k[1])} ~/.ssh/authorized_keys && echo key=1 || echo key=0\n"
+
+
+def install_script(pub):
+    """Add the key to ~/.ssh/authorized_keys once; a last line without a newline is ended first."""
+    k = shlex.quote(pub)
+    b = shlex.quote(pub.split()[1])
+    return ("umask 077; mkdir -p ~/.ssh && f=~/.ssh/authorized_keys && touch $f && "
+            f"if grep -qsF {b} $f; then echo present; else "
+            '{ [ -z "$(tail -c 1 $f)" ] || echo >> $f; } && '
+            f"printf '%s\\n' {k} >> $f && echo added; fi")
+
+
+def askpass():
+    """A helper ssh runs for the password (SSH_ASKPASS); it prints the variable it is given."""
+    p = os.path.join(control_dir(), "askpass")
+    if not os.path.exists(p):
+        with open(p, "w") as f:
+            f.write('#!/bin/sh\nprintf \'%s\\n\' "$CASTOR_FLEET_PASSWORD"\n')
+        os.chmod(p, 0o700)
+    return p
 
 
 def ssh_error(err):
@@ -181,6 +236,7 @@ def summarize(h, d, ms):
     rid = d.get("robot", "").split()
     c["robot"] = f"id {rid[0]}, /{rid[1]}" if len(rid) == 2 else ""
     c["fc"] = {"true": "on", "false": "off"}.get(d.get("fc", ""), "")
+    c["hasKey"] = {"1": "yes", "0": "no"}.get(d.get("key", ""), "")
     cs = d["containers"]
     c["containers"] = cs
     # castor-update restarts only what changed, so components can carry different revisions
@@ -285,14 +341,19 @@ class Fleet:
         self.cards = {h["name"]: dict(h, state="off", status="Checking", containers=[]) for h in self.hosts}
         self.new_logs, self.last = [], {}          # last docker timestamp seen per (host, container)
         self.followers, self.sigs = {}, {}
+        self.notes = {}                             # name -> (text, state, time) after an access attempt
         self.changed, self.stop = True, threading.Event()
         os.makedirs(LOGS, exist_ok=True)
+        self.pub = ensure_key()
+        f = subprocess.run(["ssh-keygen", "-lf", "-"], input=self.pub, capture_output=True, text=True).stdout.split() if self.pub else []
+        self.key_info = f"{self.pub.split()[-1]}  {f[1]}" if len(f) > 1 else ""
+        self.script = PROBE + key_check(self.pub)
 
     # ---- status
     def probe(self, h):
         t0 = time.monotonic()
         try:
-            r = subprocess.run(ssh_cmd(h, PROBE), capture_output=True, text=True, timeout=TIMEOUT, errors="replace")
+            r = subprocess.run(ssh_cmd(h, self.script), capture_output=True, text=True, timeout=TIMEOUT, errors="replace")
             ok, out, err = r.returncode == 0, r.stdout, r.stderr
         except subprocess.TimeoutExpired:
             ok, out, err = False, "", "timed out"
@@ -302,14 +363,54 @@ class Fleet:
             card = dict(h, **summarize(h, d, ms), checked=time.time())
         else:
             state, text = ssh_error(err)
-            card = dict(h, state=state, status=text, containers=[], checked=time.time())
+            card = dict(h, state=state, status=text, containers=[], checked=time.time(), needsPassword="Permission denied" in err)
             if state == "warn" and "not trusted" in text:
                 card["fingerprint"] = self.fingerprint(h)
             d = None
         with self.lock:
+            note = self.notes.get(h["name"])
+            if note and time.time() - note[2] < 60:
+                card["note"], card["noteState"] = note[0], note[1]
             self.cards[h["name"]] = card
             self.changed = True
         self.follow(h, d)
+
+    def set_note(self, name, text, state):
+        with self.lock:
+            self.notes[name] = (text, state, time.time())
+            if name in self.cards:
+                self.cards[name] = dict(self.cards[name], note=text, noteState=state)
+            self.changed = True
+
+    def access(self, name, password=""):
+        """Add the fleet key to a Pi: over the connection that already works (an agent key), or
+        with the Pi's password (it reaches ssh only through SSH_ASKPASS and is not kept)."""
+        h = next((x for x in self.hosts if x["name"] == name), None)
+        if not h or not self.pub:
+            return
+        self.set_note(name, "Adding this laptop's key...", "warn")
+        script = install_script(self.pub)
+        if password:
+            cmd = ["ssh", "-o", "BatchMode=no", "-o", "PubkeyAuthentication=no", "-o", "ControlPath=none",
+                   "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "NumberOfPasswordPrompts=1"] + host_opts(h)
+            cmd += [f"{h['user']}@{h['host']}", script]
+            env = dict(os.environ, SSH_ASKPASS=askpass(), SSH_ASKPASS_REQUIRE="force", CASTOR_FLEET_PASSWORD=password)
+        else:
+            cmd, env = ssh_cmd(h, script), None
+        try:
+            r = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=25, errors="replace")
+            ok, out, err = r.returncode == 0, r.stdout, r.stderr
+        except subprocess.TimeoutExpired:
+            ok, out, err = False, "", "timed out"
+        if ok and ("added" in out or "present" in out):
+            self.set_note(name, "This laptop's key is on the Pi", "good")
+        elif "Permission denied" in err:
+            self.set_note(name, "Wrong password" if password else "Login refused", "bad")
+        elif "Host key verification failed" in err or "IDENTIFICATION HAS CHANGED" in err:
+            self.set_note(name, "Trust the Pi's host key first", "bad")
+        else:
+            self.set_note(name, ssh_error(err)[1], "bad")
+        self.probe(h)
 
     def poller(self, h, delay):
         self.stop.wait(delay)
@@ -392,13 +493,15 @@ class Fleet:
                         break
                     if cmd[0] == "trust":
                         threading.Thread(target=self.trust, args=cmd[1:], daemon=True).start()
+                    elif cmd[0] == "access":
+                        threading.Thread(target=self.access, args=cmd[1:], daemon=True).start()
                 with self.lock:
                     logs, self.new_logs = self.new_logs, []
                     cards = [dict(self.cards[h["name"]]) for h in self.hosts] if self.changed else None
                     self.changed = False
                 if cards is not None or logs:
                     try:
-                        self.conn.send({"hosts": cards, "logs": logs, "dir": DIR})
+                        self.conn.send({"hosts": cards, "logs": logs, "dir": DIR, "key": self.key_info})
                     except (OSError, BrokenPipeError):
                         break
         finally:

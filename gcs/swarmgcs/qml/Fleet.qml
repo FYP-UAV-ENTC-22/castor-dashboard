@@ -8,11 +8,13 @@ Item {
     property string level: ""
     function apply() { gcs.fleetFilter(p.src, p.level, find.text) }
     ColumnLayout { anchors { fill: parent; margins: 8 } spacing: 8
-        RowLayout { Layout.fillWidth: true; Layout.preferredHeight: 392; Layout.maximumHeight: 392; spacing: 8
-            Repeater { model: gcs.fleet
-                FleetCard { required property var modelData; h: modelData; selected: gcs.fleetSel === modelData.name
+        RowLayout { Layout.fillWidth: true; Layout.preferredHeight: 404; Layout.maximumHeight: 404; spacing: 8
+            // keyed by count, not by the list: a new snapshot every few seconds must not rebuild
+            // the cards (a password being typed would be lost)
+            Repeater { model: gcs.fleet.length
+                FleetCard { required property int index; h: gcs.fleet[index] || ({}); selected: gcs.fleetSel === h.name
                     Layout.fillWidth: true; Layout.fillHeight: true; Layout.preferredWidth: 1
-                    onPicked: { p.src = ""; gcs.fleetSelect(modelData.name); p.apply() } } }
+                    onPicked: { p.src = ""; gcs.fleetSelect(h.name); p.apply() } } }
             Label_ { visible: gcs.fleet.length === 0; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; text: "Looking for the fleet..."; color: T.dim } }
         Rectangle { Layout.fillWidth: true; Layout.fillHeight: true; color: T.panel; border.color: T.line; radius: 4; clip: true
             Row { id: bar; x: 12; y: 6; height: 30; spacing: 2
@@ -43,6 +45,8 @@ Item {
             Label_ { anchors.centerIn: parent; visible: gcs.fleetTotal === 0; color: T.faint
                 text: gcs.fleetHost.containers && gcs.fleetHost.containers.length ? "No log lines yet" : "This Pi runs no CASTOR containers" }
             Label_ { id: foot; anchors { left: parent.left; right: parent.right; bottom: parent.bottom; leftMargin: 12; bottomMargin: 4 } height: 20
-                text: gcs.fleetSel ? "Kept in " + gcs.fleetDir + "/logs/" + gcs.fleetSel + "/" : ""; color: T.faint; font.pixelSize: 12 } }
+                text: gcs.fleetSel ? "Kept in " + gcs.fleetDir + "/logs/" + gcs.fleetSel + "/" : ""; color: T.faint; font.pixelSize: 12 }
+            Label_ { anchors { right: parent.right; bottom: parent.bottom; rightMargin: 12; bottomMargin: 4 } height: 20
+                visible: gcs.fleetKey !== ""; text: "This laptop's key: " + gcs.fleetKey; color: T.faint; font.pixelSize: 12 } }
     }
 }

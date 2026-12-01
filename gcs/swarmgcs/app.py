@@ -151,7 +151,7 @@ class Bridge(QObject):
         super().__init__()
         self.conn, self.s, self.cfg = conn, None, config.load()
         # fleet: host cards and logs from the fleet process (fleet.py), if it runs
-        self.fconn, self._fleet, self._fsel, self.fdir = fconn, [], "", ""
+        self.fconn, self._fleet, self._fsel, self.fdir, self.fkey = fconn, [], "", "", ""
         self.flogs = collections.defaultdict(list)      # host -> [(time key, clock, src, level, text)], sorted
         self.flog = FleetLog()
         if fconn is not None:
@@ -202,7 +202,7 @@ class Bridge(QObject):
         try:
             while self.fconn.poll():
                 m = self.fconn.recv()
-                self.fdir = m.get("dir", self.fdir)
+                self.fdir, self.fkey = m.get("dir", self.fdir), m.get("key", self.fkey)
                 if m["hosts"] is not None:
                     self._fleet = [dict(h, color=COLORS[(h.get("slot") or 4) - 1] if 1 <= (h.get("slot") or 0) <= 4 else T_FAINT)
                                    for h in m["hosts"]]
@@ -249,6 +249,15 @@ class Bridge(QObject):
         if self.fconn is not None:
             try:
                 self.fconn.send(("trust", name, fingerprint))
+            except OSError:
+                pass
+
+    @Slot(str, str)
+    def fleetAccess(self, name, password):
+        """Add this laptop's fleet key to a Pi; the password (if any) goes to the fleet process only."""
+        if self.fconn is not None:
+            try:
+                self.fconn.send(("access", name, password))
             except OSError:
                 pass
 
@@ -585,6 +594,7 @@ class Bridge(QObject):
     fleetCount = Property(int, lambda s: len(s.flog.rows), notify=fleetSelChanged)
     fleetTotal = Property(int, lambda s: len(s.flogs[s._fsel]) if s._fsel else 0, notify=fleetSelChanged)
     fleetDir = Property(str, lambda s: s.fdir, notify=fleetChanged)
+    fleetKey = Property(str, lambda s: s.fkey, notify=fleetChanged)
     messages = Property(QObject, lambda s: s.proxy, constant=True)
 
 

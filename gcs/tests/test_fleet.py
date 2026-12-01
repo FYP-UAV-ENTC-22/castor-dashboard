@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 
 from swarmgcs import fleet
 
@@ -81,6 +83,33 @@ def test_inventory(tmp_path):
     assert h["host"] == "raspberrypi.local" and h["user"] == "endeavor360" and h["title"] == "Raspberrypi"
     cmd = fleet.ssh_cmd(h, "true")
     assert "HostKeyAlias=raspberrypi" in cmd and "StrictHostKeyChecking=yes" in cmd and cmd[-2:] == ["endeavor360@raspberrypi.local", "true"]
+
+
+def test_fleet_key(tmp_path):
+    key = str(tmp_path / "fleet" / "ssh" / "id_ed25519")
+    pub = fleet.ensure_key(key)
+    assert pub.startswith("ssh-ed25519 ") and pub.split()[2].startswith("castor-dashboard@")
+    assert oct(os.stat(key).st_mode & 0o777) == "0o600" and fleet.ensure_key(key) == pub      # made once
+    c = fleet.summarize({"name": "x"}, fleet.parse_probe(PROBE_OUT + "key=1\n"), 10)
+    assert c["hasKey"] == "yes"
+    assert fleet.summarize({"name": "x"}, fleet.parse_probe(PROBE_OUT), 10)["hasKey"] == ""
+
+
+def test_key_install_and_check(tmp_path):
+    """install_script and key_check run in a shell on the Pi; run them here against a temp home."""
+    pub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample castor-dashboard@laptop"
+    sh = lambda s: subprocess.run(["sh", "-c", s], env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]},
+                                  capture_output=True, text=True).stdout.strip()
+    ak = tmp_path / ".ssh" / "authorized_keys"
+    assert sh(fleet.key_check(pub)) == "key=0"                      # no ~/.ssh yet
+    assert sh(fleet.install_script(pub)) == "added"
+    assert oct(os.stat(tmp_path / ".ssh").st_mode & 0o777) == "0o700" and oct(os.stat(ak).st_mode & 0o777) == "0o600"
+    assert sh(fleet.install_script(pub)) == "present" and ak.read_text() == pub + "\n"
+    assert sh(fleet.key_check(pub)) == "key=1"
+    assert sh(fleet.key_check(pub.replace("laptop", "other"))) == "key=1"    # the key counts, not its comment
+    ak.write_text("ssh-rsa AAAAB3other kiran@laptop")                       # last line without a newline
+    assert sh(fleet.install_script(pub)) == "added"
+    assert ak.read_text().splitlines() == ["ssh-rsa AAAAB3other kiran@laptop", pub]
 
 
 def test_fleet_log_filter():

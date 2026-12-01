@@ -52,6 +52,15 @@ Host keys are checked under the host's name, so a new network or address needs n
 change. A host whose key is not known yet shows the key's fingerprint and a "Trust
 this key" button.
 
+Each laptop gets its own fleet key, `~/.castor/fleet/ssh/id_ed25519` (no passphrase,
+comment `castor-dashboard@<laptop>`), made on first start and shown at the bottom of
+the page. The "Laptop key" row says whether a Pi has it. If it does not, "add it"
+copies the key over the connection that already works (for example your own key in
+the SSH agent). A Pi that accepts no key of this laptop shows a password field
+instead: the password goes to ssh once and is not stored. After that the dashboard
+reaches the Pi with no agent and no password. Adding the key is the only thing the
+Fleet page writes on a Pi.
+
 Native, without Docker:
 
     cd gcs
