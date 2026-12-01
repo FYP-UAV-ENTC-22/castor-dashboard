@@ -5,6 +5,8 @@ The CASTOR ground station, checked out by [castor-main](https://github.com/FYP-U
 | Folder | Contents |
 |---|---|
 | `gcs/` | Ground station application |
+| `docker/` | The dashboard image (`Dockerfile`, `entrypoint.sh`) |
+| `scripts/` | `run_dashboard.sh` (pull and start the image), `build_image.sh` |
 | `firmware/multisik/` | Multipoint SiK 2.6 firmware source used on the HM-TRP radios |
 | `firmware/patches/` | Our changes to the upstream firmware, one patch each |
 | `firmware/stock/` | ArduPilot SiK, used for `uploader.py` and to restore a radio |
@@ -13,6 +15,29 @@ The CASTOR ground station, checked out by [castor-main](https://github.com/FYP-U
 | `backups/`, `px4_backups/` | Radio settings, test logs, Pixhawk parameters and `extras.txt` |
 
 ## Start
+
+On any Linux laptop with Docker and a desktop session, no checkout needed:
+
+    curl -fsSLO https://raw.githubusercontent.com/FYP-UAV-ENTC-22/castor-dashboard/main/scripts/run_dashboard.sh
+    bash run_dashboard.sh             # pulls ghcr.io/fyp-uav-entc-22/castor-dashboard:main and starts it
+
+Or from a checkout: `scripts/run_dashboard.sh`. Options: `--no-pull` (offline, use the
+image already here), `--foreground`, `--restart`, `--stop`, `--dev` (run this checkout's
+code inside the image, no rebuild). `CASTOR_DASHBOARD_TAG=sha-<rev>` pins a build.
+
+The container runs as you. Settings, telemetry logs and the voice cache live in
+`~/.castor/dashboard/` (`CASTOR_STATE_DIR`), mounted at the same path. The launcher
+hands in the display, sound, the serial radios (`/dev/ttyUSB*`, `/dev/ttyACM*`), the
+Docker socket, `~/.ssh` (read-only) with your SSH agent, and, if found, a castor-main
+checkout (read-only).
+A settings file from a native install (`~/.config/swarmgcs/config.json`) is copied
+over on the first run.
+
+Build the image yourself: `scripts/build_image.sh`, then
+`CASTOR_DASHBOARD_TAG=local scripts/run_dashboard.sh --no-pull`. CI
+(`.github/workflows/image.yml`) publishes `:main` and `:sha-<rev>` on every push to main.
+
+Native, without Docker:
 
     cd gcs
     ./setup.sh        # once, needs internet

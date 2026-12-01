@@ -1,0 +1,7 @@
+# The image needs only gcs/swarmgcs, gcs/requirements.txt and docker/.
+*
+!gcs/requirements.txt
+!gcs/swarmgcs/
+!docker/
+**/__pycache__
+**/*.pyc
