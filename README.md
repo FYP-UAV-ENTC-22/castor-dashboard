@@ -1,6 +1,6 @@
-# Castor Ground
+# castor-dashboard
 
-Ground side of a multi-drone system: one base radio broadcasts RTK corrections to all drones and receives telemetry from every drone on the same network.
+The CASTOR ground station, checked out by [castor-main](https://github.com/FYP-UAV-ENTC-22/castor-main) at `ground_station/castor-dashboard`. Ground side of a multi-drone system: one base radio broadcasts RTK corrections to all drones and receives telemetry from every drone on the same network.
 
 | Folder | Contents |
 |---|---|
@@ -23,5 +23,3 @@ See `gcs/README.md` and `firmware/README.md`.
 ## Network
 
 NETID 37, NODECOUNT 5, base is node 0 (broadcast), drone N = node N = `MAV_SYS_ID` N. 57600 baud, AIR_SPEED 64, TXPOWER 20. Strict time slots with a 1.6x base window.
-
-Bench result with 3 drones at 200 B/s telemetry each: corrections 100 % at 800 and 1000 B/s, 93 % at 1200 B/s.
