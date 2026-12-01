@@ -1,4 +1,7 @@
-"""UI process. Displays snapshots from the link process; never touches the radio or the base."""
+"""UI process. Displays snapshots from the link process; never touches the radio or the base.
+The Fleet page shows snapshots from the fleet process (fleet.py) the same way."""
+import bisect
+import collections
 import math
 import multiprocessing as mp
 import os
@@ -12,6 +15,7 @@ from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 
 from . import config, rtcm
+from .fleet import RING, fleet_main
 from .link import link_main, radio_ports
 from .px4 import FIX
 from .voice import Announcer, Speaker
@@ -20,6 +24,7 @@ now = time.monotonic
 GOOD, WARN, BAD, OFF, NORM = "good", "warn", "bad", "off", "norm"
 SEV = ["Emergency", "Alert", "Critical", "Error", "Warning", "Notice", "Info", "Debug"]
 COLORS = ["#4aa3df", "#e0a030", "#b58be0", "#59b89a"]
+T_FAINT = "#666666"
 
 
 def age(t):
@@ -79,6 +84,47 @@ class Filter(QSortFilterProxyModel):
         return not self.key or src == self.key or (self.key == "GCS" and not src.startswith("D"))
 
 
+class FleetLog(QAbstractListModel):
+    """The selected host's container log, filtered by container, level and search text."""
+    ROLES = {Qt.UserRole + i: n for i, n in enumerate((b"clock", b"src", b"level", b"state", b"text"), 1)}
+    LEVELS = {"": None, "warn": {"WARN", "ERROR", "FATAL"}, "error": {"ERROR", "FATAL"}}
+
+    def __init__(self):
+        super().__init__()
+        self.rows, self.src, self.level, self.find = [], "", "", ""
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def roleNames(self):
+        return {k: QByteArray(v) for k, v in self.ROLES.items()}
+
+    def data(self, ix, role):
+        _, clock, src, level, text = self.rows[ix.row()]
+        n = self.ROLES.get(role)
+        if n == b"state":
+            return BAD if level in ("ERROR", "FATAL") else WARN if level == "WARN" else NORM
+        return {b"clock": clock, b"src": src, b"level": level, b"text": text}.get(n)
+
+    def keep(self, r):
+        want = self.LEVELS.get(self.level)
+        return ((not self.src or r[2] == self.src) and (want is None or r[3] in want)
+                and (not self.find or self.find in r[4].lower()))
+
+    def reset(self, rows):
+        self.beginResetModel()
+        self.rows = [r for r in rows if self.keep(r)]
+        self.endResetModel()
+
+    def add(self, rows):
+        rows = [r for r in rows if self.keep(r)]
+        if rows:
+            n = len(self.rows)
+            self.beginInsertRows(QModelIndex(), n, n + len(rows) - 1)
+            self.rows += rows
+            self.endInsertRows()
+
+
 class Drone(QObject):
     changed = Signal()
 
@@ -98,11 +144,19 @@ class Drone(QObject):
 
 class Bridge(QObject):
     topChanged, rtcmChanged, cfgChanged, portsChanged, muteChanged = Signal(), Signal(), Signal(), Signal(), Signal()
+    fleetChanged, fleetSelChanged = Signal(), Signal()
     spoken = ""
 
-    def __init__(self, conn):
+    def __init__(self, conn, fconn=None):
         super().__init__()
         self.conn, self.s, self.cfg = conn, None, config.load()
+        # fleet: host cards and logs from the fleet process (fleet.py), if it runs
+        self.fconn, self._fleet, self._fsel, self.fdir = fconn, [], "", ""
+        self.flogs = collections.defaultdict(list)      # host -> [(time key, clock, src, level, text)], sorted
+        self.flog = FleetLog()
+        if fconn is not None:
+            self.fnt = QSocketNotifier(fconn.fileno(), QSocketNotifier.Read, self)
+            self.fnt.activated.connect(self.recvFleet)
         self._top, self._rtcm, self._ports = {"base": {}, "radio": {}, "rtcm": {}}, [], []
         self.msgs = Messages()
         self.proxy = Filter()
@@ -142,6 +196,64 @@ class Bridge(QObject):
             self.conn.send(c)
         except OSError:
             pass
+
+    # ---- fleet
+    def recvFleet(self):
+        try:
+            while self.fconn.poll():
+                m = self.fconn.recv()
+                self.fdir = m.get("dir", self.fdir)
+                if m["hosts"] is not None:
+                    self._fleet = [dict(h, color=COLORS[(h.get("slot") or 4) - 1] if 1 <= (h.get("slot") or 0) <= 4 else T_FAINT)
+                                   for h in m["hosts"]]
+                    if not self._fsel and self._fleet:
+                        self._fsel = self._fleet[0]["name"]
+                        self.fleetSelChanged.emit()
+                    self.fleetChanged.emit()
+                # Each container's backlog arrives as a burst: keep every host's lines in time order.
+                late = False
+                for host, key, clock, src, level, text in m["logs"]:
+                    rows = self.flogs[host]
+                    r = (key, clock, src, level, text)
+                    if rows and key < rows[-1][0]:
+                        bisect.insort(rows, r)
+                        late = late or host == self._fsel
+                    else:
+                        rows.append(r)
+                        if host == self._fsel and not late:
+                            self.flog.add([r])
+                    if len(rows) > RING:
+                        del rows[:len(rows) - RING]
+                if late:
+                    self.flog.reset(self.flogs[self._fsel])
+                if m["logs"]:
+                    self.fleetSelChanged.emit()
+        except (EOFError, OSError):
+            self.fnt.setEnabled(False)
+
+    @Slot(str)
+    def fleetSelect(self, name):
+        self._fsel = name
+        self.flog.reset(self.flogs[name])
+        self.fleetSelChanged.emit()
+        self.fleetChanged.emit()
+
+    @Slot(str, str, str)
+    def fleetFilter(self, src, level, find):
+        self.flog.src, self.flog.level, self.flog.find = src, level, find.strip().lower()
+        self.flog.reset(self.flogs[self._fsel])
+        self.fleetSelChanged.emit()
+
+    @Slot(str, str)
+    def fleetTrust(self, name, fingerprint):
+        if self.fconn is not None:
+            try:
+                self.fconn.send(("trust", name, fingerprint))
+            except OSError:
+                pass
+
+    def fleetSelHost(self):
+        return next((h for h in self._fleet if h["name"] == self._fsel), {})
 
     def alert(self, key, on, src, text, sev=4, clear=None):
         old = self.alerts.get(key, False)
@@ -466,6 +578,13 @@ class Bridge(QObject):
     conf = Property("QVariantMap", lambda s: s.cfg, notify=cfgChanged)
     ports = Property("QVariantList", lambda s: s._ports, notify=portsChanged)
     drones = Property("QVariantList", lambda s: s._drones, constant=True)
+    fleet = Property("QVariantList", lambda s: s._fleet, notify=fleetChanged)
+    fleetSel = Property(str, lambda s: s._fsel, notify=fleetSelChanged)
+    fleetHost = Property("QVariantMap", fleetSelHost, notify=fleetChanged)
+    fleetLog = Property(QObject, lambda s: s.flog, constant=True)
+    fleetCount = Property(int, lambda s: len(s.flog.rows), notify=fleetSelChanged)
+    fleetTotal = Property(int, lambda s: len(s.flogs[s._fsel]) if s._fsel else 0, notify=fleetSelChanged)
+    fleetDir = Property(str, lambda s: s.fdir, notify=fleetChanged)
     messages = Property(QObject, lambda s: s.proxy, constant=True)
 
 
@@ -482,6 +601,10 @@ def main():
     proc = ctx.Process(target=link_main, args=(config.load(), child), name="swarmgcs-link")
     proc.start()
     child.close()
+    fconn, fchild = ctx.Pipe()      # the fleet process: SSH status and logs of every Pi
+    fproc = ctx.Process(target=fleet_main, args=(fchild,), name="swarmgcs-fleet", daemon=True)
+    fproc.start()
+    fchild.close()
     QQuickStyle.setStyle("Basic")
     app = QGuiApplication(sys.argv)
     app.setApplicationName("Castor Ground")
@@ -489,7 +612,7 @@ def main():
     f = QFont("Open Sans")
     f.setPixelSize(14)
     app.setFont(f)
-    bridge = Bridge(conn)
+    bridge = Bridge(conn, fconn)
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("gcs", bridge)
     engine.load(QUrl.fromLocalFile(os.path.join(os.path.dirname(__file__), "qml", "Main.qml")))
@@ -510,7 +633,14 @@ def main():
     bridge.speaker.stop()
     bridge.nt.setEnabled(False)
     bridge.send("quit")
+    try:
+        fconn.send(("quit",))
+    except OSError:
+        pass
     proc.join(4)
     if proc.is_alive():
         proc.terminate()
+    fproc.join(4)
+    if fproc.is_alive():
+        fproc.terminate()
     sys.exit(rc)
