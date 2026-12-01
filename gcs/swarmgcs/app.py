@@ -1,0 +1,516 @@
+"""UI process. Displays snapshots from the link process; never touches the radio or the base."""
+import math
+import multiprocessing as mp
+import os
+import sys
+import time
+
+from PySide6.QtCore import (Property, QAbstractListModel, QByteArray, QModelIndex, QObject, QSocketNotifier,
+                            QSortFilterProxyModel, Qt, QTimer, QUrl, Signal, Slot)
+from PySide6.QtGui import QFont, QGuiApplication, QIcon
+from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQuickControls2 import QQuickStyle
+
+from . import config, rtcm
+from .link import link_main, radio_ports
+from .px4 import FIX
+from .voice import Announcer, Speaker
+
+now = time.monotonic
+GOOD, WARN, BAD, OFF, NORM = "good", "warn", "bad", "off", "norm"
+SEV = ["Emergency", "Alert", "Critical", "Error", "Warning", "Notice", "Info", "Debug"]
+COLORS = ["#4aa3df", "#e0a030", "#b58be0", "#59b89a"]
+
+
+def age(t):
+    return None if not t else now() - t
+
+
+def agetxt(a):
+    if a is None:
+        return "--"
+    return f"{a:.1f} s" if a < 10 else (f"{a:.0f} s" if a < 120 else f"{a / 60:.0f} min")
+
+
+class Messages(QAbstractListModel):
+    ROLES = {Qt.UserRole + i: n for i, n in enumerate((b"clock", b"src", b"sev", b"state", b"text"), 1)}
+
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def roleNames(self):
+        return {k: QByteArray(v) for k, v in self.ROLES.items()}
+
+    def data(self, ix, role):
+        t, src, sev, text = self.rows[ix.row()]
+        n = self.ROLES.get(role)
+        if n == b"clock":
+            return time.strftime("%H:%M:%S", time.localtime(t))
+        if n == b"src":
+            return src
+        if n == b"sev":
+            return SEV[sev] if 0 <= sev < 8 else str(sev)
+        if n == b"state":
+            return BAD if sev <= 3 else WARN if sev == 4 else NORM
+        return text if n == b"text" else None
+
+    def add(self, items):
+        if not items:
+            return
+        n = len(self.rows)
+        self.beginInsertRows(QModelIndex(), n, n + len(items) - 1)
+        self.rows += items
+        self.endInsertRows()
+        if len(self.rows) > 2000:
+            self.beginRemoveRows(QModelIndex(), 0, 499)
+            del self.rows[:500]
+            self.endRemoveRows()
+
+
+class Filter(QSortFilterProxyModel):
+    key = ""
+
+    def filterAcceptsRow(self, row, parent):
+        src = self.sourceModel().rows[row][1]
+        return not self.key or src == self.key or (self.key == "GCS" and not src.startswith("D"))
+
+
+class Drone(QObject):
+    changed = Signal()
+
+    def __init__(self, i, parent):
+        super().__init__(parent)
+        self.i, self._d = i, {}
+
+    def set(self, d):
+        if d != self._d:
+            self._d = d
+            self.changed.emit()
+
+    d = Property("QVariantMap", lambda s: s._d, notify=changed)
+    sysid = Property(int, lambda s: s.i, constant=True)
+    color = Property(str, lambda s: COLORS[s.i - 1], constant=True)
+
+
+class Bridge(QObject):
+    topChanged, rtcmChanged, cfgChanged, portsChanged, muteChanged = Signal(), Signal(), Signal(), Signal(), Signal()
+    spoken = ""
+
+    def __init__(self, conn):
+        super().__init__()
+        self.conn, self.s, self.cfg = conn, None, config.load()
+        self._top, self._rtcm, self._ports = {"base": {}, "radio": {}, "rtcm": {}}, [], []
+        self.msgs = Messages()
+        self.proxy = Filter()
+        self.proxy.setSourceModel(self.msgs)
+        self.ref = None
+        self._drones = [Drone(i, self) for i in range(1, 5)]
+        self.alerts = {}
+        self.nt = QSocketNotifier(conn.fileno(), QSocketNotifier.Read, self)
+        self.nt.activated.connect(self.recv)
+        self.tick = QTimer(self, interval=200)
+        self.tick.timeout.connect(self.refresh)
+        self.tick.start()
+        self.ann, self.speaker, self._mute = Announcer(), Speaker(), False
+        self.ann.level = self.cfg["voice_level"]
+        self.prev = {}
+        self.vtick = QTimer(self, interval=100)
+        self.vtick.timeout.connect(self.speak)
+        self.vtick.start()
+        self.scanPorts()
+        self.refresh()
+
+    # ---- feed
+    def recv(self):
+        try:
+            while self.conn.poll():
+                self.s = self.conn.recv()
+                self.msgs.add(self.s["msgs"])
+        except (EOFError, OSError):
+            self.nt.setEnabled(False)
+            self.msgs.add([(time.time(), "GCS", 2, "Link process stopped. Corrections are not being sent. Restart the application.")])
+            self.ann.event("link_dead")
+            self.s = None
+        self.refresh()
+
+    def send(self, *c):
+        try:
+            self.conn.send(c)
+        except OSError:
+            pass
+
+    def alert(self, key, on, src, text, sev=4, clear=None):
+        old = self.alerts.get(key, False)
+        if on != old:
+            self.alerts[key] = on
+            if on:
+                self.msgs.add([(time.time(), src, sev, text)])
+            elif clear:
+                self.msgs.add([(time.time(), src, 6, clear)])
+
+    # ---- voice
+    def speak(self):
+        self.ann.level = 0 if self._mute else self.cfg["voice_level"]
+        if self.ann.level and not self.speaker.p:
+            self.speaker.start()
+        if self.speaker.poll():
+            text = self.ann.next()
+            if text:
+                self.spoken = text
+                self.speaker.say(text, self.cfg["voice_volume"])
+        elif not self.ann.level or self.speaker.failed:
+            self.ann.pending.clear()
+
+    @Slot()
+    def testVoice(self):
+        self.speaker.start()
+        if self.speaker.p:
+            self.speaker.say("Drones 1 and 3, R T K fixed.", self.cfg["voice_volume"])
+
+    def setMute(self, v):
+        self._mute = v
+        self.ann.pending.clear()
+        self.muteChanged.emit()
+
+    def callouts(self, i, d, nm, up):
+        """Spoken events of one drone; the Announcer joins, delays and limits them."""
+        a, p, ev = self.ann, self.prev.setdefault(i, {}), lambda k, x="": self.ann.event(k, i, nm, x)
+        if up and not p.get("seen"):
+            ev("joined")
+        if p.get("seen") and up != p.get("up"):
+            a.cancel("restored" if not up else "lost", i)
+            ev("restored" if up else "lost")
+        p["seen"], p["up"] = p.get("seen") or up, up
+        if not up:
+            for k in ("rtk_fixed", "rtk_float", "rtk_lost", "mode", "battery", "failsafe"):
+                a.cancel(k, i)
+            return
+        f, q = d["fix"], p.get("fix")
+        if f is not None and f != q:
+            g = lambda x: "rtk_fixed" if x == 6 else "rtk_float" if x == 5 else "rtk_lost"
+            for k in ("rtk_fixed", "rtk_float", "rtk_lost"):
+                a.cancel(k, i)
+            if f >= 5 or p.get("rtk"):
+                # back to what was last spoken: nothing to say
+                if g(f) != p.get("rtkk") or not a.said.get((g(f), i, "")):
+                    ev(g(f))
+                p["rtk"] = True
+                p["rtkk"] = g(f)
+            p["fix"] = f
+        if d["armed"] is not None:
+            if p.get("armed") is not None and d["armed"] != p["armed"]:
+                a.cancel("disarmed" if d["armed"] else "armed", i)
+                ev("armed" if d["armed"] else "disarmed")
+            p["armed"] = d["armed"]
+        if d["mode"]:
+            if p.get("mode") and d["mode"] != p["mode"]:
+                a.cancel("mode", i)
+                ev("mode", d["mode"])
+            p["mode"] = d["mode"]
+        bad = d["status"] in (5, 6)
+        if bad and not p.get("bad"):
+            ev("failsafe")
+        elif not bad:
+            a.cancel("failsafe", i)
+        p["bad"] = bad
+        low = self.alerts.get((i, "bat"), False)
+        if low and (not p.get("low") or d["armed"]):      # repeats only while armed
+            ev("battery")
+        elif not low:
+            a.cancel("battery", i)
+        p["low"] = low
+
+    def refresh(self):
+        s, c = self.s, self.cfg
+        if s is None:
+            self._top = {"base": {"text": "Link process stopped" if self.msgs.rows else "Starting", "state": BAD if self.msgs.rows else OFF, "on": False},
+                         "radio": {"text": "--", "state": OFF, "on": False}, "rtcm": {"text": "--", "state": OFF},
+                         "anyOn": False, "session": "", "n": 0,
+                         "status": {"text": "Link process stopped" if self.msgs.rows else "Starting", "state": BAD if self.msgs.rows else OFF}}
+            for dr in self._drones:
+                dr.set(self.fmt(dr.i, None, {}, None))
+            self.topChanged.emit()
+            return
+        live = {i: d for i, d in s["drones"].items() if d["t"] and age(d["t"]) < c["link_lost"] and d["lat"] and age(d["t_pos"]) < c["link_lost"]}
+        for dr in self._drones:
+            d = s["drones"][dr.i]
+            dr.set(self.fmt(dr.i, d, live, s["rtcm"]["pos"]))
+            nm = c["names"][dr.i - 1]
+            src = f"D{dr.i}"
+            if d["t"] and s["radio"]["state"] != "off":
+                a = age(d["t"])
+                self.alert((dr.i, "link"), a > c["link_lost"], src, f"{nm}: link lost", 3, f"{nm}: link restored")
+                up = a < c["link_lost"]
+                if d["fix"] == 6:
+                    self.alerts[(dr.i, "had")] = True
+                self.alert((dr.i, "rtk"), bool(up and self.alerts.get((dr.i, "had")) and d["fix"] is not None and d["fix"] < 5), src,
+                           f"{nm}: RTK lost, GPS is {FIX.get(d['fix'], d['fix'])}", 4, f"{nm}: RTK restored")
+                v = d["volt"]
+                low = bool(up and v and v < c["batt_crit"])
+                self.alert((dr.i, "bat"), low or (self.alerts.get((dr.i, "bat"), False) and bool(v and v < c["batt_crit"] + .2)), src,
+                           f"{nm}: battery {v or 0:.1f} V", 2)
+                self.callouts(dr.i, d, nm, up)
+            elif s["radio"]["state"] == "off":
+                for k in ("link", "rtk", "bat"):
+                    self.alerts[(dr.i, k)] = False
+                self.prev.get(dr.i, {}).update(up=True)
+        b, r, t = s["base"], s["radio"], s["rtcm"]
+        ST = {"connected": GOOD, "connecting": WARN, "waiting": WARN, "error": BAD, "off": OFF}
+        tx = age(t["last"])
+        sending = b["state"] == "connected" and r["state"] == "connected" and not r["detail"].startswith("replay")
+        bad = b["state"] != "off" and t["last"] > 0 and (tx is None or tx > c["rtcm_warn"])
+        was = self.alerts.get("rtcm", False)
+        self.alert("rtcm", bad, "GCS", "Corrections stopped", 3, "Corrections running again")
+        armed = any(d["armed"] for d in s["drones"].values())
+        if bad and (not was or armed):
+            self.ann.cancel("rtcm_run")
+            self.ann.event("rtcm_stop")
+        elif was and not bad:
+            self.ann.cancel("rtcm_stop")
+            if b["state"] == "connected":
+                self.ann.event("rtcm_run")
+        over = t["wire"] > c["wire_limit"] * .9
+        self.alert("wire", over, "GCS", "Correction rate is close to the radio limit", 4)
+        host = f"{c['base_host']}:{c['base_port']}"
+        self._top = {
+            "base": {"text": host if b["state"] == "connected" else "Off" if b["state"] == "off" else
+                     f"{b['state'].capitalize()}: {b['detail']}" if b["state"] != "connecting" else "Connecting",
+                     "state": ST[b["state"]], "on": b["state"] != "off"},
+            "radio": {"text": r["detail"] if r["state"] == "connected" else "Off" if r["state"] == "off" else f"{r['state'].capitalize()}: {r['detail']}",
+                      "state": ST[r["state"]], "on": r["state"] != "off",
+                      "txbuf": f"{r['txbuf']} %" if r["txbuf"] is not None and age(r["t"]) < 10 else "--"},
+            "rtcm": {"text": "Off" if b["state"] == "off" else f"{t['bps']:.0f} B/s" if tx is not None and not bad else "No data",
+                     "age": agetxt(tx) if b["state"] != "off" else "--",
+                     "state": OFF if b["state"] == "off" else BAD if bad else WARN if not sending or tx is None else GOOD,
+                     "note": "" if b["state"] == "off" or sending else "not sent: radio off",
+                     "bps": f"{t['bps']:.0f} B/s", "wire": f"{t['wire']:.0f} B/s", "limit": f"{c['wire_limit']:.0f} B/s",
+                     "lat": f"{t['lat']:.0f} ms" if t["lat"] is not None else "--",
+                     "latmax": f"{t['latmax']:.0f} ms" if t["latmax"] is not None else "--",
+                     "crc": str(t["crc"]), "dropped": str(t["dropped"]), "unsent": str(t["unsent"]),
+                     "pos": "%.7f, %.7f   %.2f m" % t["pos"] if t["pos"] else "--", "txage": agetxt(age(t["last_tx"]))},
+            "anyOn": b["state"] != "off" or r["state"] != "off", "session": s["session"]}
+        n = sum(1 for d in s["drones"].values() if d["t"] and age(d["t"]) < c["link_lost"])
+        act = lambda k: [c["names"][i - 1] for i in range(1, 5) if self.alerts.get((i, k))]
+        fs = [c["names"][i - 1] for i, d in s["drones"].items() if d["status"] in (5, 6) and d["t"] and age(d["t"]) < c["link_lost"]]
+        crit = []
+        for names, what in ((fs, "failsafe"), (act("bat"), "battery critical"), (act("link"), "link lost")):
+            if names:
+                crit.append(f"{', '.join(names)}: {what}")
+        if bad:
+            crit.append("Corrections stopped")
+        if crit:
+            st = (";  ".join(crit[:2]) + (f"  (+{len(crit) - 2})" if len(crit) > 2 else ""), BAD)
+        elif not self._top["anyOn"]:
+            st = ("Disconnected", OFF)
+        elif act("rtk"):
+            st = (", ".join(act("rtk")) + ": RTK lost", WARN)
+        elif r["state"] != "connected":
+            st = ("No radio", WARN)
+        elif b["state"] != "connected":
+            st = ("No base station", WARN)
+        elif not n:
+            st = ("Waiting for drones", WARN)
+        else:
+            fx = sum(1 for i, d in s["drones"].items() if d["fix"] == 6 and d["t"] and age(d["t"]) < c["link_lost"])
+            st = (f"RTK fixed on all {n}" if fx == n and n > 1 else "RTK fixed" if fx == n else f"RTK fixed {fx} of {n}", GOOD if fx == n else WARN)
+        self._top["status"] = {"text": st[0], "state": st[1]}
+        self._top["n"] = n
+        self.topChanged.emit()
+        rows = [{"id": i, "name": NAMES.get(i, ""), "n": e["n"], "size": e["size"], "hz": f"{e['hz']:.1f}" if e["hz"] else "--",
+                 "age": agetxt(age(e["t"])), "sent": e["sent"], "lock": i in rtcm.KEEP_ALWAYS} for i, e in sorted(t["ids"].items())]
+        if rows != self._rtcm:
+            self._rtcm = rows
+            self.rtcmChanged.emit()
+
+    def fmt(self, i, d, live, base):
+        c = self.cfg
+        o = {"name": c["names"][i - 1], "seen": False}
+
+        def put(k, text, state=NORM):
+            o[k], o[k + "S"] = text, state
+        a = age(d["t"]) if d else None
+        keys = ("link", "mode", "armed", "gps", "sats", "bat", "batd", "pos", "alt", "speed", "climb", "base", "near", "loss", "rate", "state")
+        if a is None:
+            for k in keys:
+                put(k, "--", OFF)
+            o.update(linkS=OFF, link="No link", pct=-1, fixn=0, hdg=-1, brg=-1, live=False, x=0, y=0)
+            return o
+        o["seen"] = True
+        lost = a > c["link_lost"]
+        put("link", f"No link {agetxt(a)}" if lost else agetxt(a), BAD if lost else WARN if a > c["link_warn"] else GOOD)
+        stale = lambda t: lost or age(t) is None or age(t) > c["link_warn"]
+        g = lambda st, t=d["t"]: OFF if stale(t) else st
+        put("mode", d["mode"] or "--", g(NORM))
+        put("armed", "--" if d["armed"] is None else "Armed" if d["armed"] else "Disarmed",
+            g(BAD if d["status"] in (5, 6) else WARN if d["armed"] else NORM))
+        put("state", {3: "Standby", 4: "Active", 5: "Critical", 6: "Emergency", 2: "Calibrating", 1: "Boot"}.get(d["status"], "--")
+            + (f", {d['landed'].lower()}" if d["landed"] and d["landed"] != "--" else ""), g(BAD if d["status"] in (5, 6) else NORM))
+        f = d["fix"]
+        o["fixn"] = f or 0
+        put("gps", FIX.get(f, "--") if f is not None else "--", g(GOOD if f == 6 else WARN if f in (4, 5) else BAD if f is None or f < 3 else NORM, d["t_gps"]))
+        h = d["hdop"]
+        put("sats", f"{d['sats'] if d['sats'] is not None else '--'} sats   HDOP {f'{h:.2f}' if h is not None else '--'}",
+            g(WARN if (d["sats"] or 0) < 10 or (h or 9) > 2 else NORM, d["t_gps"]))
+        v, p = d["volt"], d["pct"]
+        bs = NORM if v is None else BAD if v < c["batt_crit"] else WARN if v < c["batt_warn"] else GOOD
+        put("bat", "--" if v is None else f"{v:.2f} V" + (f"   {p} %" if p is not None else ""), g(bs, d["t_bat"]))
+        put("batd", "--" if d["amp"] is None else f"{d['amp']:.1f} A", g(NORM, d["t_bat"]))
+        o["pct"] = -1 if p is None else p
+        put("pos", "--" if not d["lat"] else f"{d['lat']:.7f}   {d['lon']:.7f}", g(NORM, d["t_pos"]))
+        put("alt", "--" if d["relalt"] is None else f"{d['relalt']:.1f} m", g(NORM, d["t_pos"]))
+        put("speed", "--" if d["vh"] is None else f"{d['vh']:.1f} m/s", g(NORM, d["t_pos"]))
+        put("climb", "--" if d["vz"] is None else f"{d['vz']:+.1f} m/s", g(NORM, d["t_pos"]))
+        o["hdg"] = -1 if d["hdg"] is None or stale(d["t_pos"]) else d["hdg"]
+        o["live"], o["x"], o["y"], o["brg"] = i in live, 0, 0, -1
+        ref = base or self.ref
+        if i in live:
+            if not ref:
+                ref = self.ref = (d["lat"], d["lon"])
+            k = math.radians(1) * 6371000
+            o["x"], o["y"] = (d["lon"] - ref[1]) * k * math.cos(math.radians(ref[0])), (d["lat"] - ref[0]) * k
+            if base:
+                o["brg"] = math.degrees(math.atan2(-o["x"], -o["y"])) % 360
+        o["base_known"] = bool(base)
+        put("base", "--" if not (base and d["lat"]) else f"{rtcm.distance(base[0], base[1], d['lat'], d['lon']):.1f} m", g(NORM, d["t_pos"]))
+        ds = [(rtcm.distance(d["lat"], d["lon"], x["lat"], x["lon"]), j) for j, x in live.items() if j != i] if i in live else []
+        put("near", f"{min(ds)[0]:.1f} m to D{min(ds)[1]}" if ds else "--", g(NORM, d["t_pos"]))
+        put("loss", "--" if d["loss"] is None else f"{d['loss']:.1f} %", g(WARN if (d["loss"] or 0) > 10 else NORM))
+        put("rate", "--" if d["rate"] is None else f"{d['rate']:.0f} B/s", g(NORM))
+        return o
+
+    # ---- actions
+    @Slot(str)
+    def toggle(self, which):
+        on = self._top[which]["on"]
+        self.send("disconnect", [which]) if on else self.send("connect", dict(self.cfg), [which])
+
+    @Slot()
+    def connectAll(self):
+        if self._top["anyOn"]:
+            self.send("disconnect", ["base", "radio"])
+        else:
+            self.send("connect", dict(self.cfg), ["base", "radio"])
+
+    @Slot("QVariantMap", result=str)
+    def saveCfg(self, m):
+        c = dict(self.cfg)
+        try:
+            for k, v in m.items():
+                if k not in config.DEFAULTS:
+                    continue
+                t = type(config.DEFAULTS[k])
+                c[k] = list(v) if t is list else t(v.strip() if isinstance(v, str) else v)
+            if not c["base_host"]:
+                return "Host address is empty"
+            if not 0 < c["base_port"] < 65536 or not 0 < c["mirror_port"] < 65536:
+                return "Port must be 1 to 65535"
+            if not 200 <= c["wire_limit"] <= 5000:
+                return "Radio limit must be 200 to 5000 B/s"
+            if c["link_warn"] >= c["link_lost"]:
+                return "Link warning must be shorter than link lost"
+            if not 0 <= c["voice_level"] <= 3 or not 0 <= c["voice_volume"] <= 100:
+                return "Voice volume must be 0 to 100"
+            if c["batt_crit"] > c["batt_warn"]:
+                return "Critical battery must be below the warning"
+            config.save(c)
+        except (ValueError, TypeError):
+            return "One of the numbers is not valid"
+        except OSError as e:
+            return f"Could not save: {e.strerror}"
+        link_keys = ("base_host", "base_port", "mountpoint", "username", "password")
+        radio_keys = ("radio_port", "baud")
+        again = []
+        if self._top["base"].get("on") and any(c[k] != self.cfg[k] for k in link_keys):
+            again.append("base")
+        if self._top["radio"].get("on") and any(c[k] != self.cfg[k] for k in radio_keys):
+            again.append("radio")
+        self.cfg = c
+        self.cfgChanged.emit()
+        self.send("config", dict(c))
+        if again:
+            self.send("connect", dict(c), again)
+        self.refresh()
+        return ""
+
+    @Slot(int, bool)
+    def sendId(self, mid, on):
+        d = set(self.cfg["rtcm_drop"])
+        d.discard(mid) if on else d.add(mid)
+        self.saveCfg({"rtcm_drop": sorted(d)})
+
+    @Slot(str)
+    def mark(self, text):
+        self.send("mark", text or "event")
+
+    @Slot(str)
+    def filterMsgs(self, key):
+        self.proxy.beginResetModel()
+        self.proxy.key = key
+        self.proxy.endResetModel()
+
+    @Slot()
+    def scanPorts(self):
+        self._ports = [{"value": "auto", "text": "Automatic"}] + [{"value": p, "text": f"{p.replace('/dev/', '')}  {n}"} for p, n in radio_ports()]
+        cur = self.cfg["radio_port"]
+        if cur not in [p["value"] for p in self._ports]:
+            self._ports.append({"value": cur, "text": cur})
+        self.portsChanged.emit()
+
+    muted = Property(bool, lambda s: s._mute, setMute, notify=muteChanged)
+    top = Property("QVariantMap", lambda s: s._top, notify=topChanged)
+    rtcmRows = Property("QVariantList", lambda s: s._rtcm, notify=rtcmChanged)
+    conf = Property("QVariantMap", lambda s: s.cfg, notify=cfgChanged)
+    ports = Property("QVariantList", lambda s: s._ports, notify=portsChanged)
+    drones = Property("QVariantList", lambda s: s._drones, constant=True)
+    messages = Property(QObject, lambda s: s.proxy, constant=True)
+
+
+NAMES = {1002: "GPS L1 observations", 1004: "GPS L1/L2 observations", 1005: "Base position", 1006: "Base position with height",
+         1010: "GLONASS L1 observations", 1012: "GLONASS L1/L2 observations", 1033: "Receiver description", 1230: "GLONASS biases"}
+for _b, _n in ((1070, "GPS"), (1080, "GLONASS"), (1090, "Galileo"), (1100, "SBAS"), (1110, "QZSS"), (1120, "BeiDou")):
+    for _k in range(1, 8):
+        NAMES[_b + _k] = f"{_n} MSM{_k}"
+
+
+def main():
+    ctx = mp.get_context("spawn")
+    conn, child = ctx.Pipe()
+    proc = ctx.Process(target=link_main, args=(config.load(), child), name="swarmgcs-link")
+    proc.start()
+    child.close()
+    QQuickStyle.setStyle("Basic")
+    app = QGuiApplication(sys.argv)
+    app.setApplicationName("Castor Ground")
+    app.setDesktopFileName("swarmgcs")
+    f = QFont("Open Sans")
+    f.setPixelSize(14)
+    app.setFont(f)
+    bridge = Bridge(conn)
+    engine = QQmlApplicationEngine()
+    engine.rootContext().setContextProperty("gcs", bridge)
+    engine.load(QUrl.fromLocalFile(os.path.join(os.path.dirname(__file__), "qml", "Main.qml")))
+    if not engine.rootObjects():
+        bridge.send("quit")
+        proc.join(3)
+        sys.exit(1)
+    if bridge.cfg["autoconnect"]:
+        bridge.send("connect", dict(bridge.cfg), ["base", "radio"])
+    shot = os.environ.get("SWARMGCS_SHOT")          # "file:page:seconds" for automated screenshots
+    if shot:
+        path, page, sec = shot.rsplit(":", 2)
+        w = engine.rootObjects()[0]
+        w.setProperty("page", int(page))
+        QTimer.singleShot(int(float(sec) * 1000), lambda: (w.grabWindow().save(path), app.quit()))
+    rc = app.exec()
+    del engine
+    bridge.speaker.stop()
+    bridge.nt.setEnabled(False)
+    bridge.send("quit")
+    proc.join(4)
+    if proc.is_alive():
+        proc.terminate()
+    sys.exit(rc)

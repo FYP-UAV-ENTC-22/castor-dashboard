@@ -1,0 +1,5 @@
+piper-tts==1.8.0
+pymavlink==2.4.50
+pyserial==3.5
+PySide6_Essentials==6.12.0
+pytest==9.2.0

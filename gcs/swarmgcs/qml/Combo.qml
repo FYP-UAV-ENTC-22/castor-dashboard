@@ -1,0 +1,14 @@
+import QtQuick
+import QtQuick.Controls.Basic
+import "."
+ComboBox {
+    id: c
+    implicitHeight: 32; implicitWidth: 220; textRole: "text"; valueRole: "value"; font.pixelSize: 14
+    contentItem: Text { leftPadding: 8; text: c.displayText; color: T.text; font.pixelSize: 14; verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight }
+    background: Rectangle { color: T.button; radius: 3 }
+    indicator: Text { x: c.width - 22; anchors.verticalCenter: parent.verticalCenter; text: "▾"; color: T.text }
+    delegate: ItemDelegate { required property var modelData; required property int index; width: c.width; highlighted: c.highlightedIndex === index
+        contentItem: Text { text: modelData.text; color: T.text; font.pixelSize: 14; elide: Text.ElideRight }
+        background: Rectangle { color: highlighted ? T.buttonHi : T.field } }
+    popup.background: Rectangle { color: T.field; border.color: T.line }
+}

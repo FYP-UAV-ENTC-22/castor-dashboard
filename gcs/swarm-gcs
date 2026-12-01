@@ -1,0 +1,3 @@
+#!/bin/sh
+# ROS puts its own Python packages on PYTHONPATH; keep them out.
+cd "$(dirname "$(readlink -f "$0")")" && unset PYTHONPATH && exec .venv/bin/python -m swarmgcs "$@"

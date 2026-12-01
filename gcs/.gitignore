@@ -1,0 +1,5 @@
+.venv/
+logs/
+voice/
+__pycache__/
+.pytest_cache/
