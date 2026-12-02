@@ -5,6 +5,7 @@ import collections
 import math
 import multiprocessing as mp
 import os
+import subprocess
 import sys
 import time
 
@@ -164,6 +165,7 @@ class Bridge(QObject):
         self.proxy = Filter()
         self.proxy.setSourceModel(self.msgs)
         self.ref = None
+        self.inhibit = None
         self._drones = [Drone(i, self) for i in range(1, 5)]
         self.alerts = {}
         self.nt = QSocketNotifier(conn.fileno(), QSocketNotifier.Read, self)
@@ -315,6 +317,20 @@ class Bridge(QObject):
             elif clear:
                 self.msgs.add([(time.time(), src, 6, clear)])
 
+    def awake(self, on):
+        """Keep the computer from sleeping while connected: sleep stops the corrections."""
+        if on and self.inhibit is None:
+            try:
+                self.inhibit = subprocess.Popen(["systemd-inhibit", "--what=idle:sleep", "--who=Castor Ground",
+                                                 "--why=Sending RTK corrections", "--mode=block", "cat"],
+                                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                self.inhibit = False
+        elif not on and self.inhibit:
+            self.inhibit.stdin.close()          # cat ends, and with it the lock; also if this program dies
+            self.inhibit.wait(2)
+            self.inhibit = None
+
     # ---- voice
     def speak(self):
         self.ann.level = 0 if self._mute else self.cfg["voice_level"]
@@ -456,6 +472,7 @@ class Bridge(QObject):
                      "crc": str(t["crc"]), "dropped": str(t["dropped"]), "unsent": str(t["unsent"]),
                      "pos": "%.7f, %.7f   %.2f m" % t["pos"] if t["pos"] else "--", "txage": agetxt(age(t["last_tx"]))},
             "anyOn": b["state"] != "off" or r["state"] != "off", "session": s["session"]}
+        self.awake(self._top["anyOn"])
         n = sum(1 for d in s["drones"].values() if d["t"] and age(d["t"]) < c["link_lost"])
         act = lambda k: [c["names"][i - 1] for i in range(1, 5) if self.alerts.get((i, k))]
         fs = [c["names"][i - 1] for i, d in s["drones"].items() if d["status"] in (5, 6) and d["t"] and age(d["t"]) < c["link_lost"]]
@@ -527,7 +544,7 @@ class Bridge(QObject):
         put("alt", "--" if d["relalt"] is None else f"{d['relalt']:.1f} m", g(NORM, d["t_pos"]))
         put("speed", "--" if d["vh"] is None else f"{d['vh']:.1f} m/s", g(NORM, d["t_pos"]))
         put("climb", "--" if d["vz"] is None else f"{d['vz']:+.1f} m/s", g(NORM, d["t_pos"]))
-        o["hdg"] = -1 if d["hdg"] is None or stale(d["t_pos"]) else d["hdg"]
+        o["hdg"] = -1 if d["hdg"] is None or stale(d["t_hdg"]) else d["hdg"]
         o["live"], o["x"], o["y"], o["brg"] = i in live, 0, 0, -1
         ref = base or self.ref
         if i in live:
@@ -687,6 +704,7 @@ def main():
     rc = app.exec()
     del engine
     bridge.speaker.stop()
+    bridge.awake(False)
     bridge.nt.setEnabled(False)
     bridge.send("quit")
     try:

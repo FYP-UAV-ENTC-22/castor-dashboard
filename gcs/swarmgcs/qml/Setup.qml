@@ -64,7 +64,7 @@ Item {
                 Item { Layout.fillHeight: true } }
             ColumnLayout { spacing: 18; Layout.alignment: Qt.AlignTop
                 Section { title: "Program"
-                    SRow { label: "Connect at start"; FactToggle { key: "autoconnect" } }
+                    SRow { label: "Connect at start"; note: "Reconnects by itself after a drop, until you press Disconnect"; FactToggle { key: "autoconnect" } }
                     SRow { label: "Copy telemetry to UDP"; note: "For QGroundControl or MAVProxy on this computer. Receive only."; FactToggle { key: "mirror" } }
                     SRow { label: "UDP port"; Fact { key: "mirror_port"; implicitWidth: 100 } }
                     SRow { label: "Log folder"; note: gcs.top.session || gcs.conf.log_dir; last: true } } 

@@ -85,6 +85,41 @@ def test_radio_unplug_replug(h):
     h.c.send(("connect", h.cfg, ["radio"])); h.wait(lambda s: len(h.radio.rx) > 2 and s["drones"][2]["t"], 6)
 
 
+def test_everything_reconnects_by_itself(tmp_path):
+    """Connect once; then base and radio come and go with no further command."""
+    link = str(tmp_path / "radio")
+    h = H(tmp_path); h.cfg["radio_port"] = link; h.c.send(("connect", h.cfg, ["radio"]))
+    h.wait(lambda s: s["radio"]["state"] == "waiting", 5)             # radio absent
+    os.symlink(h.radio.path, link)
+    h.wait(lambda s: s["radio"]["state"] == "connected" and s["drones"][1]["t"], 5)
+    for _ in range(3):                                                # unplug and replug
+        old = h.radio; old.stop = True; os.close(old.sl); time.sleep(.2); os.close(old.m); os.unlink(link)
+        h.wait(lambda s: s["radio"]["state"] == "waiting", 5); time.sleep(1)
+        h.radio = Radio(); os.symlink(h.radio.path, link); t = time.monotonic()
+        h.wait(lambda s: s["radio"]["state"] == "connected" and s["drones"][2]["t"] > t and len(h.radio.rx) > 2, 6)
+    port = h.base.port; h.base.stop = True; h.base.drop(); h.base.s.close()   # base powered off
+    h.wait(lambda s: s["base"]["state"] == "waiting", 6); time.sleep(3)
+    h.base = Base(port); n = len(h.radio.rx)
+    h.wait(lambda s: s["base"]["state"] == "connected" and len(h.radio.rx) > n + 2, 6)
+    h.close()
+
+
+def test_started_before_base(tmp_path):
+    h = H(tmp_path); p = h.base.port; h.base.stop = True; h.base.drop(); h.base.s.close()
+    h.wait(lambda s: s["base"]["state"] == "waiting", 5); h.base = Base(p)
+    h.wait(lambda s: s["base"]["state"] == "connected" and s["rtcm"]["bps"] > 0, 5); h.close()
+
+
+def test_heading_without_position():
+    from swarmgcs.link import Link
+    from swarmgcs.px4 import mav
+    class C:
+        def send(s, x): pass
+    L = Link(dict(config.DEFAULTS, mirror=False), C()); tx, rx = mav.MAVLink(None, 2, 1), mav.MAVLink(None)
+    for m, want in ((mav.MAVLink_vfr_hud_message(0, 0, 271, 0, 0, 0), 271), (mav.MAVLink_attitude_message(0, 0, 0, -1.5707963, 0, 0, 0), 270)):
+        L._on_msg(rx.parse_buffer(m.pack(tx))[0], 0); assert abs(L.drones[2]["hdg"] - want) < .1 and L.drones[2]["t_hdg"] and not L.drones[2]["t_pos"]
+
+
 def test_filter_keeps_base_position(h):
     h.cfg["rtcm_drop"] = [1107, 1117, 1006]; h.c.send(("config", h.cfg)); h.wait(lambda s: len(h.radio.rx) > 8, 15)
     h.radio.rx.clear(); h.wait(lambda s: len(h.radio.rx) > 25, 20)
@@ -94,7 +129,8 @@ def test_filter_keeps_base_position(h):
 
 def test_link_loss_and_logs(tmp_path):
     h = H(tmp_path, loss=.2)
-    h.wait(lambda s: s["drones"][1]["loss"] and s["drones"][1]["loss"] > 5, 12)
+    end = time.time() + 6
+    h.wait(lambda s: time.time() > end and s["drones"][1]["loss"] > 5 and s["drones"][1]["fix"] == 6, 15)
     h.close(); d = next(tmp_path.iterdir()); names = {p.name for p in d.iterdir()}
     assert {"telemetry.tlog", "base.rtcm3", "drones.csv", "events.csv"} <= names
     from pymavlink import mavutil
@@ -104,5 +140,5 @@ def test_link_loss_and_logs(tmp_path):
     import threading
     a, b = mp.Pipe(); from swarmgcs.link import Link
     L = Link(dict(h.cfg, radio_port=f"replay:{d/'telemetry.tlog'}", log_dir=str(tmp_path / "r")), b)
-    threading.Thread(target=L.run, daemon=True).start(); L.command(("connect", L.cfg, ["radio"])); time.sleep(3)
+    threading.Thread(target=L.run, daemon=True).start(); L.command(("connect", L.cfg, ["radio"])); time.sleep(6)
     assert L.drones[1]["t"] and L.drones[1]["fix"] == 6; L.quit.set()
