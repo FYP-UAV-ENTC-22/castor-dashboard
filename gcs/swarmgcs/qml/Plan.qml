@@ -18,7 +18,7 @@ Rectangle {
             const g = getContext("2d"), W = width, H = height; g.reset()
             const L = []; for (let i = 0; i < 4; i++) { const d = gcs.drones[i].d; if (d.live) L.push([i, d]) }
             const known = L.some(e => e[1].base_known)
-            g.font = "12px 'Open Sans'"
+            g.font = "11px 'Open Sans'"
             if (!L.length) { g.fillStyle = T.faint; g.textAlign = "center"; g.fillText("No drone position", W / 2, H / 2); return }
             const xs = L.map(e => e[1].x), ys = L.map(e => e[1].y); if (p.withBase && known) { xs.push(0); ys.push(0) }
             const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cy = (Math.min(...ys) + Math.max(...ys)) / 2
@@ -40,6 +40,6 @@ Rectangle {
             g.fillStyle = T.dim; g.textAlign = "left"; g.fillText(st + " m", 18 + px, H - 10); g.textAlign = "right"; g.fillText("N up", W - 10, H - 10)
         } }
     Row { anchors { right: parent.right; top: parent.top; margins: 6 } spacing: 4
-        Btn { text: p.withBase ? "Drones only" : "Show base"; implicitHeight: 26; font.pixelSize: 12; onClicked: { p.withBase = !p.withBase; c.requestPaint() } }
-        Btn { text: "Clear trails"; implicitHeight: 26; onClicked: { p.trails = [[], [], [], []]; c.requestPaint() } } }
+        Btn { text: p.withBase ? "Drones only" : "Show base"; implicitHeight: 24; onClicked: { p.withBase = !p.withBase; c.requestPaint() } }
+        Btn { text: "Clear trails"; implicitHeight: 24; onClicked: { p.trails = [[], [], [], []]; c.requestPaint() } } }
 }

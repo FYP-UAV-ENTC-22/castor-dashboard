@@ -15,8 +15,8 @@ ScrollView {
         Section { title: "Messages"
             Item { Layout.fillWidth: true; implicitHeight: 28
                 Repeater { model: [["ID", 0], ["Type", 80], ["Size", 340], ["Rate", 440], ["Age", 540], ["Count", 640]]
-                    Label_ { required property var modelData; x: modelData[1]; height: 28; text: modelData[0]; color: T.dim; font.pixelSize: 13 } }
-                Label_ { anchors.right: parent.right; height: 28; text: "Send"; color: T.dim; font.pixelSize: 13 } }
+                    Label_ { required property var modelData; x: modelData[1]; height: 28; text: modelData[0]; color: T.dim; font.pixelSize: T.small } }
+                Label_ { anchors.right: parent.right; height: 28; text: "Send"; color: T.dim; font.pixelSize: T.small } }
             Label_ { visible: gcs.rtcmRows.length === 0; text: "No messages received yet"; color: T.faint; Layout.preferredHeight: 36 }
             Repeater { model: gcs.rtcmRows.length
                 Item { id: rw; required property int index; readonly property var m: gcs.rtcmRows[index] || ({}); Layout.fillWidth: true; implicitHeight: 34
@@ -28,6 +28,6 @@ ScrollView {
                     Label_ { x: 540; height: 34; text: rw.m.age || "" }
                     Label_ { x: 640; height: 34; text: rw.m.n || 0 }
                     Toggle { id: sw; anchors { right: parent.right; verticalCenter: parent.verticalCenter } checked: rw.m.sent === true; enabled: rw.m.lock !== true; onToggled: { gcs.sendId(rw.m.id, checked); sw.checked = Qt.binding(() => rw.m.sent === true) } } } } }
-        Label_ { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: T.dim; font.pixelSize: 13; text: "Base position messages are always sent. Turn other messages off only if the rate is too high for the radio." }
+        Label_ { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: T.dim; font.pixelSize: T.small; text: "Base position messages are always sent. Turn other messages off only if the rate is too high for the radio." }
         Item { height: 12 } }
 }

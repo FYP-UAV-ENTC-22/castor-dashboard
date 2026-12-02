@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import threading
 
 from swarmgcs import fleet
 
@@ -35,13 +36,12 @@ def test_probe_and_card():
     d = fleet.parse_probe(PROBE_OUT)
     assert [c["short"] for c in d["containers"]] == ["vehicle", "localization", "planning", "system", "zenoh-bridge"]
     c = fleet.summarize({"name": "drone1"}, d, 240)
-    assert c["wifi"] == "castor-wifi, 63 %" and c["temp"] == "51 °C" and c["tempState"] == "good"
+    assert c["wifi"] == "63 %" and c["wifiState"] == "" and c["temp"] == "51 °C" and c["tempState"] == "good"
     assert c["throttled"] == "" and c["throttledPast"] == "under-voltage, throttled"     # 0x50000: earlier, not now
     assert c["stack"] == "4 of 5 running, old install" and c["stackState"] == "warn" and c["state"] == "warn"
-    assert c["rev"] == "957c664865de, cf39caa8ee7d"
+    assert [x["version"] for x in c["containers"]] == ["", "", "", "", ""]      # images from before versions
     assert c["gate"] == "allow, IDLE" and c["gateState"] == "good"
-    assert c["robot"] == "id 1, /drone1" and c["fc"] == "off" and c["tag"] == "main"
-    assert c["deploy"].startswith("2026-10-04 11:48") and "deploy=9a04d92a7897" in c["deploy"]
+    assert c["robot"] == "id 1, /drone1" and c["fc"] == "off" and c["deploy"] == "2026-10-04 11:48"
 
 
 def test_card_edge_cases():
@@ -190,14 +190,132 @@ def test_setup_fields():
     for line in ("  id: 4 ", "  namespace: payload\n", "  size: 1 ", "  index: 0 ", "  role: payload\n"):
         assert line in y, line
     assert "  enabled: true " in fleet.robot_yaml(dict(hosts["drone1"], fc=True), "rpi5")
-    d = fleet.parse_probe(PROBE_OUT + "model=Raspberry Pi 5 Model B Rev 1.1\nrelease=986c805f6069\nready=1\nupdate=ok 986c805f6069 1796165100 deploy\n"
+    d = fleet.parse_probe(PROBE_OUT + "model=Raspberry Pi 5 Model B Rev 1.1\nready=1\nupdate=ok 986c805f6069 1796165100 deploy\n"
                           "deploy=2026-12-02T11:00:00+05:30 drone1 release=986c805f6069 zenoh-bridge unchanged  sha256:87c4\n")
     c = fleet.summarize({"name": "drone1"}, d, 10)
-    assert c["ready"] and c["tag"] == "986c805f6069" and c["hardware"] == "rpi5" and c["update"] == "ok (deploy of 986c805f6069)"
-    assert c["deploy"] == "2026-12-02 11:00  release 986c805f6069" and c["stack"] == "4 of 5 running"
+    assert c["ready"] and c["hardware"] == "rpi5" and c["update"] == ""                 # shown only while it runs or after it failed
+    assert c["deploy"] == "2026-12-02 11:00" and c["stack"] == "4 of 5 running"
+    for u, want in (("running x 1 pull", "running (pulling)"), ("failed x 1 deploy", "failed (restarting)")):
+        assert fleet.summarize({"name": "drone1"}, fleet.parse_probe(PROBE_OUT + f"update={u}\n"), 10)["update"] == want
     c = fleet.summarize({"name": "drone1"}, fleet.parse_probe(PROBE_OUT + "ready=0\n"), 10)
     assert c["stack"] == "4 of 5 running, old install" and not c["ready"]
     assert fleet.summarize({"name": "x"}, fleet.parse_probe("docker=none\nready=0\n"), 10)["stack"] == "No Docker, not set up"
+
+
+D = {c: "sha256:" + f"{i}" * 64 for i, c in enumerate(("vehicle", "localization", "planning", "system", "old", "bridge"), 1)}
+V_OUT = "".join([
+    "now=100\ngate=allow 99 IDLE\ndocker=29\nready=1\nrobot=1 drone1\n",
+    "meta=" + json.dumps({"images": {"zenoh-bridge-ros2dds": {"digest": D["bridge"], "version": "1.10.1"}}}) + "\n",
+    *(f"c=castor-{c}-1|running|Up 2 hours|ghcr.io/fyp-uav-entc-22/castor-{c}@{D[c]}|aaaaaaaaaaaa|x|1.0.{i}|m1\n"
+      for i, c in enumerate(("vehicle", "localization", "planning", "system"))),
+    f"c=castor-zenoh-bridge-1|running|Up 2 hours|ghcr.io/fyp-uav-entc-22/zenoh-bridge-ros2dds@{D['bridge']}||x||\n",
+    f"i=sha256:aa|ghcr.io/fyp-uav-entc-22/castor-planning@{D['planning']}|1400000000|1.0.2|aaaaaaaaaaaa|m1\n",
+    f"i=sha256:bb|ghcr.io/fyp-uav-entc-22/castor-planning@{D['old']}|1390000000|1.0.1|bbbbbbbbbbbb|m1\n",
+    "i=sha256:cc||500|24.04||\n"])
+
+
+def test_component_versions():
+    """What runs, what to switch to and what is stored, per component; other ROS messages cannot be chosen."""
+    d = fleet.parse_probe(V_OUT)
+    assert [(c["short"], c["version"]) for c in d["containers"]] == [("vehicle", "1.0.0"), ("localization", "1.0.1"), ("planning", "1.0.2"),
+                                                                     ("system", "1.0.3"), ("zenoh-bridge", "1.10.1")]
+    assert [i["version"] for i in d["images"]["planning"]] == ["1.0.2", "1.0.1"] and set(d["images"]) == {"planning"}
+    card = fleet.summarize({"name": "drone1"}, d, 10)
+    offered = {"planning": [{"version": "1.10.0", "digest": "sha256:x", "interfaces": "m1"}, {"version": "1.9.0", "digest": "sha256:y", "interfaces": "m2"},
+                            {"version": "1.0.2", "digest": D["planning"], "interfaces": "m1"}]}
+    p = {x["name"]: x for x in fleet.parts(card, offered)}
+    assert [(c["text"], c["ok"]) for c in p["planning"]["choices"]] == [("1.10.0", True), ("1.9.0, other messages", False), ("1.0.1, on the Pi", True)]
+    assert p["planning"]["stored"] == [{"id": "sha256:bb", "version": "1.0.1", "size": "1390 MB"}] and p["vehicle"]["choices"] == []
+    assert not p["zenoh-bridge"]["switchable"] and fleet.parts({"containers": []}, offered) == []
+    # images from before versions carry no message set: nothing can be mixed with them
+    card = fleet.summarize({"name": "drone1"}, fleet.parse_probe(V_OUT.replace("|1.0.0|m1", "|24.04|")), 10)
+    assert not any(c["ok"] for x in fleet.parts(card, offered) for c in x["choices"])
+
+
+def test_probe_script_lines(tmp_path):
+    """The probe's own shell lines: the release file arrives whole, and docker is asked for digests
+    (docker ps shortens an image to its name without --no-trunc; join fails on a raw inspect)."""
+    (tmp_path / "release.json").write_text(json.dumps({"id": "a1", "images": {"zenoh-bridge-ros2dds": {"digest": "sha256:aa", "version": "1.10.1"}}}, indent=1) + "\n")
+    line = next(x for x in fleet.PROBE.splitlines() if x.startswith('echo "meta=')).replace("/var/lib/castor/current", str(tmp_path))
+    out = subprocess.run(["bash", "-c", line], capture_output=True, text=True).stdout
+    c = "c=castor-zenoh-bridge-1|running|Up 1 hour|ghcr.io/x/zenoh-bridge-ros2dds@sha256:aa||2026-12-02||\n"
+    d = fleet.parse_probe(out + c + "i=sha256:1|ghcr.io/x/castor-planning@sha256:" + "0" * 64 + " |5|<no value>|<no value>|<no value>\n")
+    assert d["meta"]["id"] == "a1" and d["containers"][0]["version"] == "1.10.1"
+    assert d["images"]["planning"][0]["interfaces"] == "" and d["images"]["planning"][0]["built_from"] == ""
+    assert "docker ps -a --no-trunc" in fleet.PROBE and "{{join" not in fleet.PROBE
+
+
+def test_releases_stay_listed(monkeypatch, tmp_path):
+    """Making a release lists the ones made here again: those the registry offered stay."""
+    f = fleet.Fleet.__new__(fleet.Fleet)
+    f.lock, f.found, f.offered, f.rels = threading.Lock(), [], {}, []
+    rows = [{"id": x * 12, "rev": x * 40, "title": "", "date": f"2026-12-0{n}T00:00:00Z", "versions": {}} for n, x in ((2, "b"), (1, "a"))]
+    monkeypatch.setattr(fleet.release, "online", lambda: (rows, {}))
+    monkeypatch.setattr(fleet.release, "local", lambda: rows[1:])
+    f.releases()
+    f.releases(online=False)
+    assert [r["id"] for r in f.rels] == ["b" * 12, "a" * 12]
+
+
+def test_list_of_pis(tmp_path):
+    """The Add and Edit form: what it refuses, what it fills in, what it keeps; and fleet.json stays short."""
+    hosts = fleet.inventory(str(tmp_path / "fleet.json"))
+    form = lambda **k: dict({"name": "drone4", "role": "drone", "slot": "5", "host": "", "user": "", "title": ""}, **k)
+    bad = lambda f, old="": fleet.check_host(f, hosts, old)[1]
+    assert "Name" in bad(form(name="Drone 4")) and "already" in bad(form(name="drone1")) and "taken" in bad(form(slot="4")) and "Number" in bad(form(slot="0"))
+    assert "Address" in bad(form(host="-oProxyCommand=x")) and "User" in bad(form(user="-l")) and "Role" in bad(form(role="x"))
+    h, problem = fleet.check_host(form(), hosts)
+    assert not problem and (h["host"], h["user"], h["title"], h["slot"]) == ("drone4.local", "drone4", "Drone 4", 5)
+    hosts.append(h)
+    assert fleet.check_host(form(slot="1", name="drone1"), hosts, "drone1")[1] == ""                   # its own name and number are free
+    pi = fleet.normalize({"name": "raspberrypi", "user": "endeavor360", "role": "test", "slot": 9, "id": 9, "namespace": "test1", "title": "Test Pi 4"})
+    e = fleet.check_host(form(name="bench", role="test", slot="9", user="endeavor360"), hosts + [pi], "raspberrypi")[0]
+    assert (e["host"], e["id"], e["namespace"], e["title"]) == ("bench.local", 9, "test1", "Bench")
+    fleet.save_inventory(hosts + [e], str(tmp_path / "fleet.json"))
+    text = (tmp_path / "fleet.json").read_text()
+    assert '{"name": "drone4", "role": "drone", "slot": 5}' in text and '"namespace": "test1"' in text and "drone4.local" not in text
+    assert fleet.inventory(str(tmp_path / "fleet.json")) == hosts + [e]
+    k = tmp_path / "known_hosts"
+    fleet.save_known("drone1", "ssh-ed25519 AAAA1", str(k))
+    fleet.save_known("drone10", "ssh-ed25519 AAAA2", str(k))
+    fleet.save_known("drone1", "ssh-ed25519 AAAA3", str(k))                                           # a renamed Pi: the new key replaces the old
+    assert k.read_text() == "drone10 ssh-ed25519 AAAA2\ndrone1 ssh-ed25519 AAAA3\n"
+
+
+def test_connect(monkeypatch, tmp_path):
+    """A Pi that answers is probed on and on; one that does not waits for Connect, and one that was
+    connected gets TRIES tries first."""
+    import time
+    for k in ("INVENTORY", "TEAM", "LOGS", "KEY"):
+        monkeypatch.setattr(fleet, k, str(tmp_path / k.lower()))
+    monkeypatch.setattr(fleet, "POLL", 0.01)
+    f = fleet.Fleet(None, [fleet.normalize({"name": "drone1", "slot": 1})])
+    up, calls = [False], []
+
+    def probe(h, last=True):
+        calls.append(last)
+        return up[0]
+    f.probe = probe
+
+    def until(cond):
+        end = time.time() + 5
+        while not cond():
+            assert time.time() < end, calls
+            time.sleep(.005)
+    f.start(f.hosts[0])
+    until(lambda: calls)
+    time.sleep(.1)
+    assert calls == [True]                              # offline: one try, then nothing
+    up[0] = True
+    f.connect("drone1")
+    until(lambda: len(calls) > 5)                       # connected: it goes on
+    up[0] = False
+    n = len(calls)
+    time.sleep(.2)
+    assert calls[-3:] == [False, False, True] and len(calls) - n <= fleet.TRIES + 1
+    f.remove_host("drone1")
+    until(lambda: not any(t.is_alive() for t in threading.enumerate() if "poller" in t.name))
+    assert f.cards == {} and f.hosts == []
 
 
 def test_fleet_log_filter():
