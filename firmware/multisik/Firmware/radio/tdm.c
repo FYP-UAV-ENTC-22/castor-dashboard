@@ -101,6 +101,7 @@ enum tdm_yield { YIELD_SET=true, YIELD_GET=false, YIELD_TRANSMIT=true, YIELD_REC
 // is set for any received sync packet
 static __bit blink_state;
 static __bit received_sync;
+static uint8_t unlock_count, temperature_count;
 __pdata static uint8_t sync_count; // the amount of successfull times synced 
 static __bit sync_any;
 
@@ -174,7 +175,7 @@ static __pdata uint16_t send_at_command_to;
 static __xdata char remote_at_cmd[AT_CMD_MAXLEN + 1];
 
 // local nodeCount
-__pdata static uint16_t nodeCount;
+__pdata uint16_t nodeCount;	// not static: used by mavlink.c
 
 /// display RSSI output
 void
@@ -443,7 +444,6 @@ static void temperature_update(void)
 
 /// blink the radio LED if we have not received any packets
 ///
-static uint8_t unlock_count, temperature_count;
 static void
 link_update(void)
 {
@@ -454,17 +454,21 @@ link_update(void)
 #ifdef TDM_SYNC_LOGIC
 		TDM_SYNC_PIN = true;
 #endif // TDM_SYNC_LOGIC
-	} else {
+	} else if (unlock_count != 0xFF) {	// saturate: a wrap to 0 would look like lock
 		unlock_count++;
 	}
 	
-  // Unlock greater than second
-	if (unlock_count < 2) {
+	// LED on only when the base is being heard and we are allowed to transmit
+	if (unlock_count < 2 && (nodeId == BASE_NODEID || sync_count >= SYNC_MIN_COUNT)) {
 		RADIO_LED(LED_ON);
 	} else {
-		sync_count = 0;
 		RADIO_LED(blink_state);
 		blink_state = !blink_state;
+	}
+
+	// base not heard for longer than the hold time: drop out of the time slots
+	if (unlock_count >= SYNC_HOLD_TICKS) {
+		sync_count = 0;
 		nodeTransmitSeq = 0xFFFF;
 		
 		memset(remote_statistics, 0, sizeof(remote_statistics));
@@ -479,7 +483,7 @@ link_update(void)
 	}
 	
   // Go into sync mode if we have dropped out
-	if (unlock_count > 3) {
+	if (unlock_count > SYNC_HOLD_TICKS + 1) {
 		if(sync_any) {
       if(unlock_count % 5 == 4) {
         fhop_window_change(); // Try our luck on another channel
@@ -658,7 +662,9 @@ tdm_serial_loop(void)
 			// Sync the timing sequence with the incoming packet
 			// trailer.nodeid in a sync byte is the next channel to receive/transmit on
 			if(trailer.nodeid & 0x8000){
-				if(sync_count < 0xFF && nodeTransmitSeq == 0){
+				// aligned if we are in our sync slot (seq == nodeCount) or already reset by an
+				// earlier sync packet of the same slot (seq == 0)
+				if(sync_count < 0xFF && nodeTransmitSeq % nodeCount == 0){
 					sync_count += 1;
 				}
 				nodeTransmitSeq = 0;
@@ -672,6 +678,13 @@ tdm_serial_loop(void)
 					sync_count += 1;
 				}
 				nodeTransmitSeq = trailer.nodeid + 1;
+				received_sync = true;
+			}
+			
+			// A packet from the base, heard on the hopping channel in the base's slot, also proves we
+			// are in step. Without this, lock hangs on one sync packet per cycle on one fixed channel.
+			else if (nodeId != BASE_NODEID && trailer.nodeid == BASE_NODEID && !trailer.bonus
+				 && unlock_count < SYNC_HOLD_TICKS && nodeTransmitSeq % nodeCount == 1) {
 				received_sync = true;
 			}
 			
@@ -816,8 +829,8 @@ tdm_serial_loop(void)
 		PCA0CPH5 = 0;
 #endif // WATCH_DOG_ENABLE
 		
-		// Dont send anything until we have received 20 good sync bytes
-		if (nodeId != BASE_NODEID && sync_count < 20) {
+		// Dont send anything until we have received enough good sync packets
+		if (nodeId != BASE_NODEID && sync_count < SYNC_MIN_COUNT) {
 			continue;
 		}
 
@@ -1282,7 +1295,7 @@ tdm_init(void)
 	// golay_test();
 
 	ati5_id = PARAM_MAX;
-  unlock_count = 6;
+  unlock_count = SYNC_HOLD_TICKS + 4;
   RADIO_LED(LED_OFF);
   
 #if USE_TICK_YIELD
