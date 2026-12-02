@@ -3,12 +3,14 @@
 threads: rtcm reader | serial writer | serial reader | logger | publisher (-> UI pipe)
 """
 import base64
+import json
 import collections
 import os
 import queue
 import select
 import socket
 import struct
+import subprocess
 import threading
 import time
 
@@ -46,6 +48,19 @@ def port_holder(dev):
     return ""
 
 
+def wrong_network(host):
+    """Text if this computer is not on the base station's own network, else ''."""
+    try:
+        r = json.loads(subprocess.run(["ip", "-j", "route", "get", host], capture_output=True, text=True, timeout=1).stdout)[0]
+        if "gateway" not in r and r.get("dev"):
+            return ""
+        n = subprocess.run(["nmcli", "-t", "-f", "NAME,DEVICE", "connection", "show", "--active"], capture_output=True, text=True, timeout=1).stdout
+        name = next((x.rsplit(":", 1)[0].replace("\\:", ":") for x in n.splitlines() if x.endswith(":" + r.get("dev", "?"))), "another network")
+        return f"not on the base Wi-Fi (now on {name})"
+    except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError):
+        return ""
+
+
 class Link:
     def __init__(self, cfg, conn):
         self.cfg, self.conn = cfg, conn
@@ -80,7 +95,7 @@ class Link:
     def _blank():
         return {"t": 0, "mode": None, "armed": None, "status": None, "fix": None, "sats": None, "hdop": None,
                 "hacc": None, "t_gps": 0, "lat": None, "lon": None, "alt": None, "relalt": None, "vh": None,
-                "vz": None, "hdg": None, "t_pos": 0, "volt": None, "amp": None, "pct": None, "t_bat": 0,
+                "vz": None, "hdg": None, "t_hdg": 0, "t_pos": 0, "volt": None, "amp": None, "pct": None, "t_bat": 0,
                 "landed": None, "load": None, "loss": None, "rate": None, "boot": None,
                 "hist": collections.deque()}
 
@@ -116,8 +131,9 @@ class Link:
                 continue
             gen, c, s = self.base_gen, dict(self.cfg), None
             try:
-                self.set_state("base", "connecting", f"{c['base_host']}:{c['base_port']}")
-                s = socket.create_connection((c["base_host"], int(c["base_port"])), timeout=3)
+                if self.base["state"] != "waiting":          # keep showing the reason while retrying
+                    self.set_state("base", "connecting", f"{c['base_host']}:{c['base_port']}")
+                s = socket.create_connection((c["base_host"], int(c["base_port"])), timeout=2.5)
                 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
                 first = self._ntrip(s, c) if c["mountpoint"] else b""
@@ -126,12 +142,14 @@ class Link:
                 detail = "stream ended"
             except (OSError, ValueError) as e:
                 detail = "connection timed out" if isinstance(e, socket.timeout) else (getattr(e, "strerror", None) or str(e))
+                if s is None:
+                    detail = wrong_network(c["base_host"]) or detail
             finally:
                 if s:
                     s.close()
             if self.run_base.is_set() and gen == self.base_gen:
                 self.set_state("base", "waiting", detail)
-                self.quit.wait(1.5)
+                self.quit.wait(0.7)
         self.run_base.clear()
 
     @staticmethod
@@ -272,7 +290,10 @@ class Link:
                 raise ValueError("several USB radios, choose one in Setup")
             port = ps[0][0]
         if not os.path.exists(port):
-            raise ValueError(f"{port} not present")
+            ps = radio_ports()                  # replugged radios often come back under another number
+            if len(ps) != 1 or "ttyUSB" not in port:
+                raise ValueError(f"{port} not present")
+            port = ps[0][0]
         h = "" if os.path.realpath(port).startswith("/dev/pts/") else port_holder(port)   # pts = simulator
         if h:
             raise ValueError(f"{port} is in use by {h}")
@@ -290,7 +311,7 @@ class Link:
                 port, ser = self._open(c)
             except (OSError, ValueError, serial.SerialException) as e:
                 self.set_state("radio", "waiting", str(e))
-                self.quit.wait(1.0)
+                self.quit.wait(0.5)
                 continue
             self.ser_dead.clear()
             with self.cv:
@@ -412,7 +433,13 @@ class Link:
             elif ty == "GLOBAL_POSITION_INT":
                 d.update(lat=m.lat / 1e7, lon=m.lon / 1e7, alt=m.alt / 1000, relalt=m.relative_alt / 1000,
                          vh=(m.vx ** 2 + m.vy ** 2) ** .5 / 100, vz=-m.vz / 100,
-                         hdg=None if m.hdg == 65535 else m.hdg / 100, t_pos=t)
+                         t_pos=t)
+                if m.hdg != 65535:
+                    d.update(hdg=m.hdg / 100, t_hdg=t)
+            elif ty == "VFR_HUD":                          # heading without a GPS position
+                d.update(hdg=m.heading % 360, t_hdg=t)
+            elif ty == "ATTITUDE":
+                d.update(hdg=m.yaw * 57.29578 % 360, t_hdg=t)
             elif ty == "SYS_STATUS":
                 d.update(volt=None if m.voltage_battery in (0, 65535) else m.voltage_battery / 1000,
                          amp=None if m.current_battery < 0 else m.current_battery / 100,

@@ -13,7 +13,7 @@ DEFAULTS = {
     "rtcm_drop": [],                    # RTCM ids not sent
     "names": ["Drone 1", "Drone 2", "Drone 3", "Drone 4"],
     "batt_warn": 14.4, "batt_crit": 14.0, "link_warn": 3.0, "link_lost": 8.0, "rtcm_warn": 3.0,
-    "mirror": True, "mirror_port": 14550, "voice_level": 2, "voice_volume": 70, "autoconnect": False,
+    "mirror": True, "mirror_port": 14550, "voice_level": 2, "voice_volume": 70, "autoconnect": True,
     "log_dir": os.path.join(DATA, "logs") if DATA else
                os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs"),
 }

@@ -64,6 +64,8 @@ class Radio:
         try: os.write(self.m, b)
         except OSError: pass
 
+    no_pos = False
+
     def drone(self, i):
         mv = mav.MAVLink(None, i, 1); t0 = time.time(); n = 0
         def send(m):

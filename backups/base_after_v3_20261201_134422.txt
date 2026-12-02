@@ -1,0 +1,40 @@
+# backup of /dev/ttyUSB0 @ 57600
+## ATI (banner)
+[0] MP SiK 2.6 on HM-TRP
+
+## ATI2 (board type)
+[0] 78
+
+## ATI3 (board freq)
+[0] 145
+
+## ATI4 (bootloader ver)
+[0] 1
+
+## ATI5 (params)
+[0] S0: FORMAT=27
+[0] S1: SERIAL_SPEED=57
+[0] S2: AIR_SPEED=64
+[0] S3: NETID=37
+[0] S4: TXPOWER=20
+[0] S5: ECC=0
+[0] S6: MAVLINK=1
+[0] S7: OPPRESEND=0
+[0] S8: MIN_FREQ=915000
+[0] S9: MAX_FREQ=928000
+[0] S10: NUM_CHANNELS=50
+[0] S11: DUTY_CYCLE=100
+[0] S12: LBT_RSSI=0
+[0] S13: MANCHESTER=0
+[0] S14: RTSCTS=0
+[0] S15: NODEID=0
+[0] S16: NODEDESTINATION=65535
+[0] S17: SYNCANY=0
+[0] S18: NODECOUNT=5
+
+## ATI7 (rssi)
+[1] L/R RSSI: 111/109  L/R noise: 37/29
+[2] L/R RSSI: 0/0  L/R noise: 37/0
+[3] L/R RSSI: 0/0  L/R noise: 37/0
+[4] L/R RSSI: 0/0  L/R noise: 37/0
+[0] pkts: 199 txe=0 rxe=0 stx=0 srx=0 ecc=0/0 temp=-276 dco=0

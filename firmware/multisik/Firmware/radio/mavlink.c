@@ -100,6 +100,9 @@ static void swap_bytes(__pdata uint8_t ofs, __pdata uint8_t len) __nonbanked
 	}
 }
 
+extern __pdata uint16_t nodeCount;
+static __xdata uint8_t report_node = 1;
+
 /// send a MAVLink status report packet
 void MAVLink_report(void)
 {
@@ -112,12 +115,17 @@ void MAVLink_report(void)
 	pbuf[5] = MAVLINK_MSG_ID_RADIO;
 
 	m->rxerrors	= errors.rx_errors;
-	m->fixed	= errors.corrected_packets;
+	// No error correction in this firmware, so "fixed" carries the node these signal values belong to.
+	// One drone per report, in turn: rssi = drone heard at base, remrssi = base heard at that drone.
+	m->fixed	= report_node;
 	m->txbuf	= serial_read_space();
-//	m->rssi		= statistics.average_rssi;
-//	m->remrssi	= remote_statistics.average_rssi;
-//	m->noise	= statistics.average_noise;
-//	m->remnoise	= remote_statistics.average_noise;
+	m->rssi		= statistics[report_node].average_rssi;
+	m->remrssi	= remote_statistics[report_node].average_rssi;
+	m->noise	= statistics[nodeId].average_noise;
+	m->remnoise	= remote_statistics[report_node].average_noise;
+	if (++report_node >= nodeCount - 1 || report_node >= MAX_NODE_RSSI_STATS) {	// nodeCount includes the sync slot
+		report_node = 1;
+	}
 	mavlink_crc(MAVLINK_RADIO_CRC_EXTRA);
 
 	if (serial_write_space() < sizeof(struct mavlink_RADIO_v10)+8) {

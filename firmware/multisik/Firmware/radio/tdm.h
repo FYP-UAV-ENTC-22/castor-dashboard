@@ -55,6 +55,17 @@
 // Self-reset after losing sync for UNLOCK_RESET_SEC link_update ticks (0.5 s each).
 // Swarm build sets 0 (disabled): on a drone the radio's CTS (= bootloader strap) is wired to the
 // autopilot's RTS, which may be held low, so a self-reset can leave the radio stuck in the bootloader.
+// Swarm v3: sync handling on a drone.
+// SYNC_MIN_COUNT: well aligned sync packets needed before transmitting (upstream 20, about 5 to 9 s of silence).
+// SYNC_HOLD_TICKS: link_update ticks (0.52 s) to keep the time slots running without hearing the base
+// (upstream 2). The slots free-run on the crystal: 5 s at 40 ppm is 0.2 ms, the guard time is several ms.
+#ifndef SYNC_MIN_COUNT
+#define SYNC_MIN_COUNT 3
+#endif
+#ifndef SYNC_HOLD_TICKS
+#define SYNC_HOLD_TICKS 10
+#endif
+
 #ifndef UNLOCK_RESET_SEC
 #define UNLOCK_RESET_SEC 60
 #endif
