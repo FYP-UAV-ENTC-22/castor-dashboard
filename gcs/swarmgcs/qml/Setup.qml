@@ -10,8 +10,8 @@ Item {
     Rectangle { id: nav; width: 190; height: parent.height; color: T.toolbar
         Column { y: 10; width: parent.width
             Repeater { model: ["Base station", "Base radio", "Voice", "Warnings", "Drones", "Program"]
-                Rectangle { required property string modelData; required property int index; x: 8; width: nav.width - 16; height: 38; radius: 3; color: p.cat === index ? T.button : ma.containsMouse ? T.panel : "transparent"
-                    Label_ { x: 12; height: 38; text: modelData; color: p.cat === index ? T.text : T.dim }
+                Rectangle { required property string modelData; required property int index; x: 8; width: nav.width - 16; height: 34; radius: 3; color: p.cat === index ? T.button : ma.containsMouse ? T.panel : "transparent"
+                    Label_ { x: 12; height: 34; text: modelData; color: p.cat === index ? T.text : T.dim }
                     MouseArea { id: ma; anchors.fill: parent; hoverEnabled: true; onClicked: p.cat = index } } } } }
     ScrollView { id: v; anchors { left: nav.right; right: parent.right; top: parent.top; bottom: parent.bottom } contentWidth: availableWidth
         StackLayout { width: Math.min(v.availableWidth - 48, 660); x: (v.availableWidth - width) / 2; y: 20; currentIndex: p.cat
@@ -46,7 +46,7 @@ Item {
                     SRow { label: "Volume"
                         Slider { id: vol; width: 220; from: 10; to: 100; stepSize: 5; value: gcs.conf.voice_volume; onPressedChanged: if (!pressed) { gcs.saveCfg({ voice_volume: Math.round(value) }); value = Qt.binding(() => gcs.conf.voice_volume) } } }
                     SRow { label: "Test"; last: true; Btn { text: "Play"; onClicked: gcs.testVoice() } } }
-                Label_ { Layout.fillWidth: true; wrapMode: Text.WordWrap; elide: Text.ElideNone; color: T.dim; font.pixelSize: 13
+                Label_ { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: T.dim; font.pixelSize: T.small
                     text: "Critical: link lost, battery critical, failsafe, corrections stopped.\nImportant: also RTK changes, armed, disarmed, connected.\nEverything: also flight mode changes.\n\nThe same event on several drones is spoken once. Short RTK changes, repeats and old news are left out. Drone text messages are shown but not spoken." }
                 Item { Layout.fillHeight: true } }
             ColumnLayout { spacing: 18; Layout.alignment: Qt.AlignTop

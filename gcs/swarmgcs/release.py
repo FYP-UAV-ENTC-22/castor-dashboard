@@ -1,15 +1,24 @@
 """Releases: one name for exactly what the fleet runs.
 
-A release is one castor-main revision R that CI built images for (every push to main tags all
-four components sha-<R12>, rebuilt or not): the component images and the zenoh bridge, each by
-digest (a multi-arch index, so a Pi gets arm64), the stack's compose file at R, and this
-dashboard's Pi scripts. It is kept as <state>/releases/castor-release-<R12>.tar.gz and unpacked
-on a Pi in /var/lib/castor/releases/<R12>/, where castor-update deploys it.
+Every component has its own version (castor-main components/<c>/VERSION, e.g. planning 1.0.1), and
+a version is one image that never changes: GHCR tag, three numbers. A release is a set of them
+that was on main together: one castor-main revision R for which every component has a sha-<R12>
+tag, the images and the zenoh bridge each by digest (a multi-arch index, so a Pi gets arm64), the
+stack's compose file at R, and this dashboard's Pi scripts. It is kept as
+<state>/releases/castor-release-<R12>.tar.gz and unpacked on a Pi in
+/var/lib/castor/releases/<R12>/, where castor-update deploys it. The window names a release by its
+versions, never by R.
+
+Switching one component on one Pi makes a release too (derive): the Pi's own, with one image
+exchanged, under the id <R12>-<6 hex of its digests>.
 
 Made here from the public registry and GitHub, so CI needs nothing new; a release made while
 online is usable offline. Registry is plain HTTP API calls (anonymous pull tokens), so the same
-code later reads the ground station's own registry.
+code later reads the ground station's own registry. What was read about a published version or a
+revision is kept in <state>/releases/index.json: neither changes.
 """
+import concurrent.futures
+import hashlib
 import io
 import json
 import os
@@ -33,6 +42,25 @@ PI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pi")
 UA = {"User-Agent": "castor-dashboard"}
 MANIFESTS = ", ".join(("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json",
                        "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"))
+
+
+L_VERSION, L_REVISION, L_INTERFACES = "org.opencontainers.image.version", "org.opencontainers.image.revision", "org.castor.interfaces"
+VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+def number(v):
+    """v if it is a three-number version, else "": images from before versions carry Ubuntu's
+    own version label ("24.04")."""
+    return v if VERSION.fullmatch(v or "") else ""
+
+
+def order(v):
+    return tuple(int(x) for x in v.split("."))
+
+
+def text(versions):
+    """How the window names a release: its components' versions."""
+    return "  ".join(f"{c} {versions[c]}" for c in COMPONENTS if versions.get(c))
 
 
 class Registry:
@@ -68,16 +96,22 @@ class Registry:
         with self.open(repo, f"manifests/{ref}", MANIFESTS) as r:
             return r.headers["Docker-Content-Digest"], json.load(r)
 
-    def revision(self, repo, doc, arch="arm64"):
-        """The git revision label of an image (its arm64 build, when doc is an index)."""
+    def info(self, repo, ref, arch="arm64"):
+        """One image as a release keeps it: its digest and what its labels say (those of the arm64
+        build when ref is an index): version, castor-main revision, ROS message set."""
+        digest, doc = self.manifest(repo, ref)
+        out = {"digest": digest}
         try:
             if "manifests" in doc:
                 m = next(x for x in doc["manifests"] if (x.get("platform") or {}).get("architecture") == arch)
                 doc = self.manifest(repo, m["digest"])[1]
             with self.open(repo, f"blobs/{doc['config']['digest']}") as r:
-                return (json.load(r).get("config", {}).get("Labels") or {}).get("org.opencontainers.image.revision", "")
-        except (StopIteration, KeyError, OSError, ValueError):
-            return ""
+                conf = json.load(r)
+            lb = conf.get("config", {}).get("Labels") or {}
+            out.update(version=number(lb.get(L_VERSION)), built_from=lb.get(L_REVISION, "")[:12], interfaces=lb.get(L_INTERFACES, ""))
+        except (StopIteration, KeyError, ValueError):
+            pass                # no arm64 build or no labels: the digest is all there is
+        return out
 
 
 def fetch(url, timeout=20):
@@ -98,11 +132,55 @@ def complete(tag_lists):
     return set.intersection(*sets) if sets else set()
 
 
-def available(reg=None, n=40):
-    """Commits on main that have a complete image set, newest first, marked if already made here."""
-    reg = reg or Registry()
-    ok = complete([reg.tags(f"castor-{c}") for c in COMPONENTS])
-    return [dict(c, id=c["rev"][:12], made=os.path.exists(bundle_path(c["rev"][:12]))) for c in commits(n) if c["rev"][:12] in ok]
+class Index:
+    """<state>/releases/index.json: facts that never change, so each is fetched once.
+    revs: {rev: {component: version}}; images: {"castor-planning:1.0.1": Registry.info}."""
+
+    def __init__(self, out=None):
+        self.path = os.path.join(out or DIR, "index.json")
+        try:
+            with open(self.path) as f:
+                self.d = json.load(f)
+        except (OSError, ValueError):
+            self.d = {}
+        self.revs, self.images = self.d.setdefault("revs", {}), self.d.setdefault("images", {})
+
+    def save(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        with open(self.path + ".new", "w") as f:
+            json.dump(self.d, f, indent=1, sort_keys=True)
+        os.replace(self.path + ".new", self.path)
+
+
+def versions_at(rev):
+    """{component: version} from castor-main's VERSION files at a revision ({} before they existed)."""
+    out = {}
+    for c in COMPONENTS:
+        try:
+            out[c] = number(fetch(f"https://raw.githubusercontent.com/{REPO}/{rev}/components/{c}/VERSION").strip())
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            return {}
+    return out
+
+
+def online(reg=None, index=None, n=40, per=8):
+    """What the registry offers: (releases, {component: [its versions, newest first]}).
+    Releases are commits on main with a complete image set; versions are the newest `per`."""
+    reg, index = reg or Registry(), index or Index()
+    with concurrent.futures.ThreadPoolExecutor(8) as ex:
+        tags = dict(zip(COMPONENTS, ex.map(lambda c: reg.tags(f"castor-{c}"), COMPONENTS)))
+        ok = complete(tags.values())
+        rows = [dict(c, id=c["rev"][:12]) for c in commits(n) if c["rev"][:12] in ok]
+        new = [r["rev"] for r in rows if r["rev"] not in index.revs]
+        index.revs.update(zip(new, ex.map(versions_at, new)))
+        names = {c: sorted((t for t in tags[c] if number(t)), key=order, reverse=True)[:per] for c in COMPONENTS}
+        want = [(c, v) for c in COMPONENTS for v in names[c] if f"castor-{c}:{v}" not in index.images]
+        index.images.update(zip((f"castor-{c}:{v}" for c, v in want), ex.map(lambda x: reg.info(f"castor-{x[0]}", x[1]), want)))
+    index.save()
+    return ([dict(r, versions=index.revs[r["rev"]]) for r in rows],
+            {c: [dict(index.images[f"castor-{c}:{v}"], version=v) for v in names[c]] for c in COMPONENTS})
 
 
 def bundle_path(rid, out=DIR):
@@ -141,8 +219,27 @@ def images_override(meta, services):
 
 def release_env(meta):
     lines = [f"CASTOR_RELEASE={meta['id']}", f"CASTOR_RELEASE_REV={meta['rev']}", f"CASTOR_RELEASE_DATE={meta['date']}",
-             f"CASTOR_RELEASE_TITLE={shlex.quote(meta['title'])}"]
+             f"CASTOR_RELEASE_TITLE={shlex.quote(text(versions(meta)) or meta['title'])}"]
     return "\n".join(lines) + "\n"
+
+
+def versions(meta):
+    """{component: version} of a release's metadata ("" for an image from before versions)."""
+    return {c: number((meta.get("images", {}).get(f"castor-{c}") or {}).get("version")) for c in COMPONENTS}
+
+
+def write(meta, compose, out=DIR):
+    """Pack a release from its metadata and compose file."""
+    meta["digests"] = {k: v["digest"] for k, v in meta["images"].items()}
+    services = service_images(compose)
+    unknown = sorted(set(services.values()) - set(meta["images"]))
+    if unknown:
+        raise ValueError(f"the compose file at {meta['rev'][:12]} uses images this release does not know: {', '.join(unknown)}")
+    files = {"release.json": json.dumps(meta, indent=1) + "\n", "release.env": release_env(meta),
+             "images.yml": images_override(meta, services), "docker-compose.yml": compose, **scripts()}
+    os.makedirs(out, exist_ok=True)
+    pack(bundle_path(meta["id"], out), meta["id"], files)
+    return meta
 
 
 def make(rev, title="", date="", reg=None, out=DIR, compose=None):
@@ -150,24 +247,23 @@ def make(rev, title="", date="", reg=None, out=DIR, compose=None):
     reg = reg or Registry()
     rid = rev[:12]
     compose = compose if compose is not None else fetch(f"https://raw.githubusercontent.com/{REPO}/{rev}/{COMPOSE}")
-    services = service_images(compose)
     zv = re.search(ZENOH + r":([\w.\-]+)", compose)
-    images = {}
-    for c in COMPONENTS:
-        d, doc = reg.manifest(f"castor-{c}", f"sha-{rid}")
-        images[f"castor-{c}"] = {"digest": d, "built_from": reg.revision(f"castor-{c}", doc)[:12]}
+    images = {f"castor-{c}": reg.info(f"castor-{c}", f"sha-{rid}") for c in COMPONENTS}
     if zv:
         images[ZENOH] = {"digest": reg.manifest(ZENOH, zv.group(1))[0], "version": zv.group(1)}
-    unknown = sorted(set(services.values()) - set(images))
-    if unknown:
-        raise ValueError(f"the compose file at {rid} uses images this release does not know: {', '.join(unknown)}")
-    meta = {"id": rid, "rev": rev, "title": title, "date": date, "made": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-            "images": images, "digests": {k: v["digest"] for k, v in images.items()}}
-    files = {"release.json": json.dumps(meta, indent=1) + "\n", "release.env": release_env(meta),
-             "images.yml": images_override(meta, services), "docker-compose.yml": compose, **scripts()}
-    os.makedirs(out, exist_ok=True)
-    pack(bundle_path(rid, out), rid, files)
-    return meta
+    return write({"id": rid, "rev": rev, "title": title, "date": date, "made": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                  "images": images}, compose, out)
+
+
+def derive(meta, compose, component, image, out=DIR):
+    """The release meta with one component's image exchanged (image: digest, version, ...)."""
+    images = dict(meta["images"], **{f"castor-{component}": dict(image)})
+    digests = sorted(f"{k}@{v['digest']}" for k, v in images.items())
+    base = read(meta["rev"][:12], out)
+    if base and sorted(f"{k}@{v['digest']}" for k, v in base["images"].items()) == digests:
+        return base                                     # switched back: it is the plain release again
+    rid = f"{meta['rev'][:12]}-{hashlib.sha256(' '.join(digests).encode()).hexdigest()[:6]}"
+    return write(dict(meta, id=rid, images=images, made=time.strftime("%Y-%m-%dT%H:%M:%S%z")), compose, out)
 
 
 SCRIPTS = ("castor-update", "castor-stack.service", "setup")
@@ -196,31 +292,33 @@ def scripts():
 def repack(rid, out=DIR):
     """Give a release made earlier this dashboard's current Pi scripts (offline; the images and
     the compose file stay as made). Returns True if anything changed."""
-    path = bundle_path(rid, out)
-    with tarfile.open(path) as tar:
-        files = {m.name.split("/", 1)[1]: tar.extractfile(m).read().decode() for m in tar.getmembers() if m.isfile()}
+    files = unpack(rid, out)
     new = dict(files, **scripts())
     if new == files:
         return False
-    pack(path, rid, new)
+    pack(bundle_path(rid, out), rid, new)
     return True
 
 
-def local(out=DIR):
-    """Releases already made here, newest first: [{id, rev, title, date, ...}]."""
-    rows = []
+def unpack(rid, out=DIR):
+    """{file: text} of a release made here."""
+    with tarfile.open(bundle_path(rid, out)) as tar:
+        return {m.name.split("/", 1)[1]: tar.extractfile(m).read().decode() for m in tar.getmembers() if m.isfile()}
+
+
+def read(rid, out=DIR):
+    """A release's metadata, or None if it was not made here."""
     try:
-        names = os.listdir(out)
+        return json.loads(unpack(rid, out)["release.json"])
+    except (OSError, KeyError, ValueError, tarfile.TarError):
+        return None
+
+
+def local(out=DIR):
+    """Releases already made here, newest first: [{id, rev, title, date, versions, ...}]."""
+    try:
+        ids = [m.group(1) for m in (re.fullmatch(r"castor-release-([0-9a-f]{12})\.tar\.gz", n) for n in os.listdir(out)) if m]
     except OSError:
-        return rows
-    for n in names:
-        m = re.fullmatch(r"castor-release-([0-9a-f]{12})\.tar\.gz", n)
-        if not m:
-            continue
-        try:
-            with tarfile.open(os.path.join(out, n)) as tar:
-                meta = json.load(tar.extractfile(f"{m.group(1)}/release.json"))
-            rows.append(dict(meta, made=True))
-        except (OSError, KeyError, ValueError, tarfile.TarError):
-            continue
+        return []
+    rows = [dict(m, versions=versions(m)) for m in (read(i, out) for i in ids) if m]
     return sorted(rows, key=lambda r: r.get("date", ""), reverse=True)

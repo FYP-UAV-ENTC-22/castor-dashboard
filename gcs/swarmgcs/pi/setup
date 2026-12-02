@@ -109,6 +109,7 @@ awk '/^fc:/ {f = 1} f && /^  enabled:/ {sub(/ *#.*/, ""); print "     fc link: "
 if [ ! -f /etc/castor/stack.env ]; then
     printf '%s\n' "# Read by castor-update and castor-stack.service. Robot identity lives in robot.yaml." \
         "# CASTOR_REGISTRY: where releases' images come from (GHCR, or the ground station's copy)." \
+        "# COMPOSE_PROFILES, if set here, overrides what robot.yaml's role says (see castor-update)." \
         "CASTOR_REGISTRY=ghcr.io/fyp-uav-entc-22" "CASTOR_ROBOT_CONFIG=/etc/castor/robot.yaml" > /etc/castor/stack.env
     echo "    stack.env created"
 else

@@ -3,7 +3,8 @@
 #
 # The app runs as the host user with the host's X display, sound, serial ports,
 # Docker and SSH keys handed in by the launcher. Everything it keeps lives in the
-# mounted state folder (CASTOR_STATE_DIR, default ~/.castor), never in the image.
+# mounted state folder (CASTOR_STATE_DIR, default ~/.castor) and, for what the team
+# shares, in the checkout's fleet/ folder (CASTOR_FLEET_DIR), never in the image.
 
 # The spoken-callout voice (piper, en_US ljspeech medium), checked by hash. A local build
 # can hand in files already downloaded: --build-context voice=<dir> (build_image.sh --voice-dir).
@@ -48,11 +49,11 @@ RUN apt-get update \
     && apt-get clean && rm -rf /var/lib/apt/lists/* \
     && grep -q mdns4_minimal /etc/nsswitch.conf
 
-# The UI font (Open Sans). The base image's own uid-1000 user goes: the launcher runs the
+# The UI font (Open Sans), and iw for the laptop's Wi-Fi name and signal. The base image's own uid-1000 user goes: the launcher runs the
 # container as the host user, and the entrypoint writes that user (name, uid, $HOME) into
 # the container's passwd, so ssh finds ~/.ssh (it reads the home from passwd, not $HOME).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends fonts-open-sans \
+    && apt-get install -y --no-install-recommends fonts-open-sans iw \
     && apt-get clean && rm -rf /var/lib/apt/lists/* \
     && userdel -r ubuntu \
     && chmod 0666 /etc/passwd /etc/group

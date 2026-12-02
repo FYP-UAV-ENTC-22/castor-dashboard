@@ -15,7 +15,7 @@ from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 
 from . import config, rtcm
-from .fleet import RING, fleet_main
+from .fleet import RING, check_host, fleet_main
 from .link import link_main, radio_ports
 from .px4 import FIX
 from .voice import Announcer, Speaker
@@ -144,7 +144,7 @@ class Drone(QObject):
 
 class Bridge(QObject):
     topChanged, rtcmChanged, cfgChanged, portsChanged, muteChanged = Signal(), Signal(), Signal(), Signal(), Signal()
-    fleetChanged, fleetSelChanged, fleetDeployChanged, fleetTeamChanged = Signal(), Signal(), Signal(), Signal()
+    fleetChanged, fleetSelChanged, fleetDeployChanged, fleetTeamChanged, wifiChanged = Signal(), Signal(), Signal(), Signal(), Signal()
     spoken = ""
 
     def __init__(self, conn, fconn=None):
@@ -153,6 +153,7 @@ class Bridge(QObject):
         # fleet: host cards and logs from the fleet process (fleet.py), if it runs
         self.fconn, self._fleet, self._fsel, self.fdir, self.fkey = fconn, [], "", "", ""
         self._rels, self._dep = [], ["", ""]        # releases and the deploy status line
+        self._wifi, self.fconf = {"ssid": "", "signal": "--", "state": "off", "ip": ""}, ""
         self._team = {"keys": [], "note": ["", ""], "own": False}     # team keys and their status line
         self.flogs = collections.defaultdict(list)      # host -> [(time key, clock, src, level, text)], sorted
         self.flog = FleetLog()
@@ -204,7 +205,10 @@ class Bridge(QObject):
         try:
             while self.fconn.poll():
                 m = self.fconn.recv()
-                self.fdir, self.fkey = m.get("dir", self.fdir), m.get("key", self.fkey)
+                self.fdir, self.fkey, self.fconf = m.get("dir", self.fdir), m.get("key", self.fkey), m.get("conf", self.fconf)
+                if m.get("wifi") is not None:
+                    self._wifi = m["wifi"]
+                    self.wifiChanged.emit()
                 if m.get("releases") is not None or m.get("deploy") is not None:
                     self._rels = m["releases"] if m.get("releases") is not None else self._rels
                     self._dep = list(m["deploy"]) if m.get("deploy") is not None else self._dep
@@ -215,8 +219,9 @@ class Bridge(QObject):
                 if m["hosts"] is not None:
                     self._fleet = [dict(h, color=COLORS[(h.get("slot") or 4) - 1] if 1 <= (h.get("slot") or 0) <= 4 else T_FAINT)
                                    for h in m["hosts"]]
-                    if not self._fsel and self._fleet:
-                        self._fsel = self._fleet[0]["name"]
+                    if self._fleet and self._fsel not in [h["name"] for h in self._fleet]:
+                        self._fsel = self._fleet[0]["name"]         # the first one, or the selected one was removed
+                        self.flog.reset(self.flogs[self._fsel])
                         self.fleetSelChanged.emit()
                     self.fleetChanged.emit()
                 # Each container's backlog arrives as a burst: keep every host's lines in time order.
@@ -255,11 +260,47 @@ class Bridge(QObject):
 
     @Slot(str, str)
     def fleetTrust(self, name, fingerprint):
-        if self.fconn is not None:
-            try:
-                self.fconn.send(("trust", name, fingerprint))
-            except OSError:
-                pass
+        self.fsend("trust", name, fingerprint)
+
+    @Slot(str)
+    def fleetConnect(self, name):
+        """Probe one Pi now, or all of them (""): the Connect and Refresh buttons."""
+        self.fsend("connect", name)
+
+    @Slot("QVariantMap", str, result=str)
+    def fleetSave(self, new, old):
+        """Add a Pi to fleet.json, or change the one called old. Returns what is wrong, or ""."""
+        problem = check_host(new, self._fleet, old)[1]
+        if not problem:
+            self.fsend("save_host", dict(new), old)
+        return problem
+
+    @Slot(str)
+    def fleetRemove(self, name):
+        self.fsend("remove_host", name)
+
+    @Slot(str, str, str)
+    def fleetSwitch(self, name, component, version):
+        self.fsend("switch", name, component, version)
+
+    @Slot(str, str)
+    def fleetDeleteImage(self, name, image):
+        self.fsend("delete_image", name, image)
+
+    @Slot(str)
+    def copy(self, text):
+        QGuiApplication.clipboard().setText(text)
+
+    @Slot(result=str)
+    def fleetLogText(self):
+        """The log lines shown (after the filters), as text to copy."""
+        return "\n".join(f"{clock} {src} {text}" for _, clock, src, _, text in self.flog.rows)
+
+    @Slot(result=str)
+    def messagesText(self):
+        m, n = self.proxy, range(self.proxy.rowCount())
+        rows = [self.msgs.rows[m.mapToSource(m.index(i, 0)).row()] for i in n]
+        return "\n".join(f"{time.strftime('%H:%M:%S', time.localtime(t))} {src} {text}" for t, src, _, text in rows)
 
     def fsend(self, *cmd):
         if self.fconn is not None:
@@ -636,6 +677,8 @@ class Bridge(QObject):
     fleetCount = Property(int, lambda s: len(s.flog.rows), notify=fleetSelChanged)
     fleetTotal = Property(int, lambda s: len(s.flogs[s._fsel]) if s._fsel else 0, notify=fleetSelChanged)
     fleetDir = Property(str, lambda s: s.fdir, notify=fleetChanged)
+    fleetConf = Property(str, lambda s: s.fconf, notify=fleetChanged)
+    wifi = Property("QVariantMap", lambda s: s._wifi, notify=wifiChanged)
     fleetKey = Property(str, lambda s: s.fkey, notify=fleetChanged)
     fleetReleases = Property("QVariantList", lambda s: s._rels, notify=fleetDeployChanged)
     fleetDeployNote = Property("QVariantList", lambda s: s._dep, notify=fleetDeployChanged)
@@ -666,7 +709,7 @@ def main():
     app.setApplicationName("Castor Ground")
     app.setDesktopFileName("swarmgcs")
     f = QFont("Open Sans")
-    f.setPixelSize(14)
+    f.setPixelSize(12)
     app.setFont(f)
     bridge = Bridge(conn, fconn)
     engine = QQmlApplicationEngine()

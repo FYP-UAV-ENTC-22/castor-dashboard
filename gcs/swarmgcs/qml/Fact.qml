@@ -14,5 +14,5 @@ Field {
         text = Qt.binding(current)
     }
     onTextEdited: error = ""
-    Label_ { visible: f.error !== ""; text: f.error; color: T.state("bad"); font.pixelSize: 12; anchors { right: parent.right; top: parent.bottom } }
+    Label_ { visible: f.error !== ""; text: f.error; color: T.state("bad"); font.pixelSize: T.small; anchors { right: parent.right; top: parent.bottom } }
 }

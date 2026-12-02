@@ -17,6 +17,14 @@
 # or a bench Pi with fc.enabled: false) lets an update through. If no CASTOR
 # component is running at all there is nothing to disrupt, so no gate is needed.
 #
+# Which containers run follows robot.yaml's zenoh.role: a drone runs all of them, the
+# payload only vehicle, system and the zenoh bridge (the compose file's "drone" profile;
+# COMPOSE_PROFILES in /etc/castor/stack.env overrides it). The choice is written to the
+# release's .env, which docker compose reads here and at boot.
+#
+# The version a component ran before stays on the Pi, so switching back needs no
+# download; older ones are removed (or delete them from the dashboard).
+#
 # Images come from CASTOR_REGISTRY in /etc/castor/stack.env (GHCR, or the ground
 # station's copy); the release names each one by digest, so both give the same bits.
 # /var/lib/castor/current points at the deployed release; castor-stack.service starts
@@ -43,7 +51,7 @@ while [ $# -gt 0 ]; do
         --check) check=1; shift ;;
         --pull) pull_only=1; shift ;;
         --force) force=1; shift ;;
-        -h|--help) sed -n '2,24p' "$0" | sed 's/^# \?//'; exit 0 ;;
+        -h|--help) sed -n '2,32p' "$0" | sed 's/^# \?//'; exit 0 ;;
         -*) die "unknown option '$1' (try --help)" ;;
         *) rel="$1"; shift ;;
     esac
@@ -64,6 +72,9 @@ for f in release.env images.yml docker-compose.yml; do
 done
 # shellcheck disable=SC1091
 source "$REL/release.env"
+profiles=drone
+grep -qsE "^[^#]*\\brole:[[:space:]]*[\"']?payload\\b" "${CASTOR_ROBOT_CONFIG:-/etc/castor/robot.yaml}" && profiles=""
+[ "$(cat "$REL/.env" 2>/dev/null)" = "COMPOSE_PROFILES=$profiles" ] || echo "COMPOSE_PROFILES=$profiles" > "$REL/.env"
 compose=(docker compose -f "$REL/docker-compose.yml" -f "$REL/images.yml")
 docker info >/dev/null 2>&1 || die "cannot talk to Docker (are you in the docker group, or root?)"
 mapfile -t ALL < <("${compose[@]}" config --services | grep -vx zenoh-config)
@@ -103,8 +114,18 @@ image_of() {
     [ -n "$ref" ] && echo "$CASTOR_REGISTRY/$ref"
 }
 
+# What the image says it is: its version (1.0.1), or the revision of an image from before versions.
+# The zenoh bridge carries neither label; release.json knows its version.
+version_of() {
+    local v
+    v=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$1" 2>/dev/null) || { echo "?"; return; }
+    v=${v//<no value>/}                     # docker's word for a missing label
+    case "${1##*/}" in zenoh-*) v=$(tr -d ' \n' < "$REL/release.json" 2>/dev/null | sed -n 's/.*"zenoh-bridge-ros2dds":{[^}]*"version":"\([^"]*\)".*/\1/p') ;; esac
+    [[ "${v%% *}" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] && echo "${v%% *}" || { v=${v#* }; echo "${v:0:12}"; }
+}
+
 if [ "$check" -eq 1 ]; then
-    say "Release $rel (castor-main ${CASTOR_RELEASE_REV:0:12}) against what runs here"
+    say "Release $rel (${CASTOR_RELEASE_TITLE:-}) against what runs here"
     for svc in "${ALL[@]}"; do
         want=$(image_of "$svc"); digest=${want##*@}
         have=$(docker inspect --format '{{.Image}}' "castor-$svc-1" 2>/dev/null || true)
@@ -118,8 +139,8 @@ if [ "$check" -eq 1 ]; then
     exit 0
 fi
 
-say "Release $rel: castor-main ${CASTOR_RELEASE_REV:0:12} ${CASTOR_RELEASE_TITLE:-}"
-echo "    images from $CASTOR_REGISTRY"
+say "Release $rel: ${CASTOR_RELEASE_TITLE:-}"
+echo "    images from $CASTOR_REGISTRY, containers: ${ALL[*]}"
 
 say "Update gate"
 if [ "$force" -eq 1 ]; then echo "    skipped (--force)"; else gate_check; fi
@@ -131,7 +152,7 @@ done
 
 say "Pulling"
 # One image at a time, so progress shows image by image (zenoh-config shares system's image).
-mapfile -t IMAGES < <(for s in "${ALL[@]}" zenoh-config; do image_of "$s"; done | sort -u)
+mapfile -t IMAGES < <(for s in "${ALL[@]}" zenoh-config; do image_of "$s"; done | awk 'NF && !seen[$0]++')
 for img in "${IMAGES[@]}"; do
     r=${img##*/}
     d=${r#*@sha256:}
@@ -166,12 +187,12 @@ mkdir -p "$(dirname "$LOG")"
 ros_restarted=0
 for svc in "${ALL[@]}"; do
     img=$(image_of "$svc")
-    rev=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$img" 2>/dev/null || echo "?")
+    ver=$(version_of "$img")
     now_id=$(docker inspect --format '{{.Image}}' "castor-$svc-1" 2>/dev/null || true)
     changed=$([ "${before[$svc]}" != "$now_id" ] && echo restarted || echo unchanged)
     [ "$changed" = restarted ] && [ "$svc" != zenoh-bridge ] && ros_restarted=1
-    printf '    %-13s %-10s %s\n' "$svc" "$changed" "${rev:0:12}"
-    printf '%s %s release=%s %s %s %s %s\n' "$(date -Is)" "$(hostname)" "$rel" "$svc" "$changed" "${rev:0:12}" "${img##*@}" >> "$LOG"
+    printf '    %-13s %-10s %s\n' "$svc" "$changed" "$ver"
+    printf '%s %s release=%s %s %s %s %s\n' "$(date -Is)" "$(hostname)" "$rel" "$svc" "$changed" "$ver" "${img##*@}" >> "$LOG"
 done
 
 # zenoh-plugin-ros2dds 1.10.1 (#722, fix in PR #738): when a restart removes a route, the route's matching
@@ -183,13 +204,17 @@ if [ "$ros_restarted" -eq 1 ] && [ "${before[zenoh-bridge]:-}" = "$(docker inspe
         && echo "    restarted zenoh-bridge to drop stale routes (zenoh-plugin-ros2dds #722)"
 fi
 
-# Remove the images this update replaced, by ID: never a blanket prune.
+# Of every component this update changed, keep the running image and the one before it; remove
+# older ones, by ID: never a blanket prune.
 for svc in "${ALL[@]}"; do
     old=${before[$svc]}
     now=$(docker inspect --format '{{.Image}}' "castor-$svc-1" 2>/dev/null || true)
-    if [ -n "$old" ] && [ "$old" != "$now" ] && [ -z "$(docker ps -aq --filter "ancestor=$old")" ]; then
-        docker image rm "$old" >/dev/null 2>&1 && echo "    removed old $svc image ${old:7:12}" || true
-    fi
+    if [ -z "$old" ] || [ -z "$now" ] || [ "$old" = "$now" ]; then continue; fi
+    img=$(image_of "$svc")
+    docker image ls --no-trunc --format '{{.ID}} {{.Repository}}' | awk -v r="${img%@*}" '$2 == r {print $1}' | sort -u | while read -r id; do
+        if [ "$id" = "$now" ] || [ "$id" = "$old" ] || [ -n "$(docker ps -aq --filter "ancestor=$id")" ]; then continue; fi
+        docker image rm "$id" >/dev/null 2>&1 && echo "    removed an older $svc image ${id:7:12}" || true
+    done
 done
 
 # Keep the newest $KEEP releases (by copy time); never the current one.

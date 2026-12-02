@@ -7,52 +7,67 @@ Item {
     property string src: ""
     property string level: ""
     property var targets: []          // hosts chosen for the next deploy
+    property string view: "cards"     // cards | pi (one Pi's own view) | form (add or edit one)
     function apply() { gcs.fleetFilter(p.src, p.level, find.text) }
     function toggle(n) { p.targets = p.targets.indexOf(n) >= 0 ? p.targets.filter(x => x !== n) : p.targets.concat([n]) }
+    function open(n) { p.src = ""; gcs.fleetSelect(n); p.apply(); p.view = "pi" }
+    readonly property int online: gcs.fleet.filter(x => x.ms !== undefined).length
     ColumnLayout { anchors { fill: parent; margins: 8 } spacing: 8
-        RowLayout { Layout.fillWidth: true; Layout.preferredHeight: 446; Layout.maximumHeight: 446; spacing: 8
-            // keyed by count, not by the list: a new snapshot every few seconds must not rebuild
-            // the cards (a password being typed would be lost)
-            Repeater { model: gcs.fleet.length
-                FleetCard { required property int index; h: gcs.fleet[index] || ({}); selected: gcs.fleetSel === h.name
-                    Layout.fillWidth: true; Layout.fillHeight: true; Layout.preferredWidth: 1
-                    onPicked: { p.src = ""; gcs.fleetSelect(h.name); p.apply() } } }
-            Label_ { visible: gcs.fleet.length === 0; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; text: "Looking for the fleet..."; color: T.dim } }
-        // deploy: a release (castor-main build, every image by digest) to the chosen Pis
-        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 44; color: T.panel; border.color: T.line; radius: 4
-            Row { id: dep; x: 12; anchors.verticalCenter: parent.verticalCenter; spacing: 8
-                Label_ { text: "Release"; font.weight: Font.DemiBold; height: 32 }
-                Combo { id: rel; width: 360
-                    model: gcs.fleetReleases.map(r => ({ text: r.id + "  " + r.title + (r.made ? "" : "   (not made yet)"), value: r.id })) }
-                Btn { text: "Refresh"; onClicked: gcs.fleetRefresh() }
-                Item { width: 8; height: 1 }
-                Label_ { text: "to"; height: 32; color: T.dim }
+        RowLayout { Layout.fillWidth: true; Layout.maximumHeight: T.control; spacing: 8
+            Btn { visible: p.view !== "cards"; text: "←  All Pis"; onClicked: p.view = "cards" }
+            Label_ { text: p.view === "cards" ? p.online + " of " + gcs.fleet.length + " Pis connected" : p.view === "pi" ? gcs.fleetHost.title || "" : ""; font.weight: Font.DemiBold; font.pixelSize: T.head }
+            Item { Layout.fillWidth: true }
+            Btn { text: "Refresh"; onClicked: { gcs.fleetConnect(""); gcs.fleetRefresh() } }
+            Btn { visible: p.view === "cards"; text: "Add Pi"; onClicked: { form.load(null); p.view = "form" } } }
+        // the cards, or one Pi alone in their place; scrolls when it does not fit
+        Flickable { id: fl; Layout.fillWidth: true; Layout.fillHeight: true; Layout.preferredHeight: 3; Layout.minimumHeight: Math.min(180, contentHeight); Layout.maximumHeight: Math.max(60, contentHeight); clip: true
+            contentWidth: width; contentHeight: p.view === "cards" ? grid.implicitHeight : p.view === "pi" ? pi.implicitHeight : form.implicitHeight
+            acceptedButtons: Qt.NoButton; boundsBehavior: Flickable.StopAtBounds      // wheel and bar: a drag selects text
+            onContentHeightChanged: returnToBounds()
+            ScrollBar.vertical: ScrollBar { policy: fl.contentHeight > fl.height ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff }
+            readonly property int inner: width - (contentHeight > height ? 12 : 0)
+            GridLayout { id: grid; visible: p.view === "cards"; width: fl.inner; columns: Math.max(1, Math.floor((fl.inner + 8) / 238)); rowSpacing: 8; columnSpacing: 8; uniformCellWidths: true
+                // keyed by count, not by the list: a new snapshot every few seconds must not rebuild
+                // the cards (a password being typed would be lost)
                 Repeater { model: gcs.fleet.length
-                    Chip { required property int index; readonly property var hh: gcs.fleet[index] || ({}); y: 3
+                    FleetCard { required property int index; h: gcs.fleet[index] || ({})
+                        Layout.fillWidth: true; Layout.fillHeight: true; onPicked: p.open(h.name) } }
+                Label_ { visible: gcs.fleet.length === 0; Layout.fillWidth: true; Layout.preferredHeight: 60; horizontalAlignment: Text.AlignHCenter; text: "No Pis in the list: Add Pi"; color: T.dim } }
+            PiView { id: pi; visible: p.view === "pi"; width: fl.inner; h: gcs.fleetHost; onEdit: { form.load(gcs.fleetHost); p.view = "form" } onGone: p.view = "cards" }
+            PiForm { id: form; visible: p.view === "form"; width: fl.inner; onDone: name => { if (name && form.old) p.open(name); else p.view = "cards" } } }
+        // deploy: a release (castor-main build, every image by digest) to the chosen Pis
+        Rectangle { id: strip; readonly property bool two: width < dep.width + 330       // the status goes under the controls
+            visible: p.view === "cards"; Layout.fillWidth: true; Layout.preferredHeight: two ? 62 : 40; color: T.panel; border.color: T.line; radius: 4
+            Row { id: dep; x: 12; y: 6; spacing: 8
+                Label_ { text: "Release"; font.weight: Font.DemiBold; height: T.control }
+                Combo { id: rel; width: 450; model: gcs.fleetReleases.map(r => ({ text: r.text, value: r.id })) }
+                Label_ { text: "to"; height: T.control; color: T.dim }
+                Repeater { model: gcs.fleet.length
+                    Chip { required property int index; readonly property var hh: gcs.fleet[index] || ({}); y: 2
                         text: hh.title || ""; on: p.targets.indexOf(hh.name) >= 0; onClicked: p.toggle(hh.name) } }
                 Btn { primary: true; text: "Deploy"; enabled: rel.currentIndex >= 0 && p.targets.length > 0
                     onClicked: gcs.fleetDeploy(p.targets, rel.currentValue) } }
-            Label_ { anchors { left: dep.right; leftMargin: 16; right: parent.right; rightMargin: 12; verticalCenter: parent.verticalCenter } height: 32
-                text: gcs.fleetDeployNote[0] || "Pis pull first; they restart only if every pull worked"; font.pixelSize: 13
+            Label_ { x: strip.two ? 12 : dep.width + 28; y: strip.two ? 34 : 6; width: strip.width - x - 12; height: strip.two ? 22 : T.control
+                text: gcs.fleetDeployNote[0] || "Pis pull first; they restart only if every pull worked"; font.pixelSize: T.small
                 color: gcs.fleetDeployNote[1] ? T.state(gcs.fleetDeployNote[1]) : T.faint } }
         // team keys: who besides this laptop may log in to the Pis (a marked block of authorized_keys)
-        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 44; color: T.panel; border.color: T.line; radius: 4
+        Rectangle { visible: p.view === "cards"; Layout.fillWidth: true; Layout.preferredHeight: 40; color: T.panel; border.color: T.line; radius: 4
             Row { id: tk; x: 12; anchors.verticalCenter: parent.verticalCenter; spacing: 8
-                Label_ { text: "Team keys"; font.weight: Font.DemiBold; height: 32 }
+                Label_ { text: "Team keys"; font.weight: Font.DemiBold; height: T.control }
                 Repeater { model: gcs.fleetTeam
-                    Rectangle { required property var modelData; y: 3; height: 26; radius: 3; color: T.field; width: kt.implicitWidth + 40
-                        Label_ { id: kt; x: 10; height: 26; text: modelData.title; font.pixelSize: 13 }
-                        Label_ { id: kx; anchors.right: parent.right; anchors.rightMargin: 9; height: 26; text: "\u00d7"; color: kma.containsMouse ? T.text : T.dim }
+                    Rectangle { required property var modelData; y: 2; height: 24; radius: 3; color: T.field; width: kt.implicitWidth + 40
+                        Label_ { id: kt; x: 10; height: 24; text: modelData.title; font.pixelSize: T.small }
+                        Label_ { id: kx; anchors.right: parent.right; anchors.rightMargin: 9; height: 24; text: "\u00d7"; color: kma.containsMouse ? T.text : T.dim }
                         MouseArea { id: kma; anchors { fill: kx; margins: -5 } hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                             onClicked: gcs.fleetTeamRemove(modelData.key) } } }
-                Label_ { visible: gcs.fleetTeam.length === 0; text: "none yet"; color: T.faint; height: 32; font.pixelSize: 13 }
-                Field { id: newkey; width: 300; implicitHeight: 32; placeholderText: "Paste a public key (one .pub line)"; onAccepted: if (addk.enabled) addk.clicked() }
+                Label_ { visible: gcs.fleetTeam.length === 0; text: "none yet"; color: T.faint; height: T.control; font.pixelSize: T.small }
+                Field { id: newkey; width: 300; placeholderText: "Paste a public key (one .pub line)"; onAccepted: if (addk.enabled) addk.clicked() }
                 Btn { id: addk; text: "Add"; enabled: newkey.text.trim() !== ""; onClicked: { gcs.fleetTeamAdd(newkey.text); newkey.text = "" } }
                 Btn { text: "Write to Pis"; onClicked: gcs.fleetTeamWrite() } }
-            Label_ { anchors { left: tk.right; leftMargin: 16; right: parent.right; rightMargin: 12; verticalCenter: parent.verticalCenter } height: 32
-                text: gcs.fleetTeamNote[0] || "Keys of the people and laptops allowed onto every Pi"; font.pixelSize: 13
+            Label_ { anchors { left: tk.right; leftMargin: 16; right: parent.right; rightMargin: 12; verticalCenter: parent.verticalCenter } height: T.control
+                text: gcs.fleetTeamNote[0] || "Keys of the people and laptops allowed onto every Pi"; font.pixelSize: T.small
                 color: gcs.fleetTeamNote[1] ? T.state(gcs.fleetTeamNote[1]) : T.faint } }
-        Rectangle { Layout.fillWidth: true; Layout.fillHeight: true; color: T.panel; border.color: T.line; radius: 4; clip: true
+        Rectangle { Layout.fillWidth: true; Layout.fillHeight: true; Layout.preferredHeight: 2; Layout.minimumHeight: 140; color: T.panel; border.color: T.line; radius: 4; clip: true
             Row { id: bar; x: 12; y: 6; height: 30; spacing: 2
                 Label_ { text: "Log  " + (gcs.fleetHost.title || ""); font.weight: Font.DemiBold; height: 30; width: 104 }
                 Repeater { model: [""].concat((gcs.fleetHost.containers || []).map(x => x.short))
@@ -61,28 +76,29 @@ Item {
                 Repeater { model: [["All levels", ""], ["Warnings", "warn"], ["Errors", "error"]]
                     Chip { required property var modelData; text: modelData[0]; on: p.level === modelData[1]; onClicked: { p.level = modelData[1]; p.apply() } } } }
             Row { anchors { right: parent.right; rightMargin: 8; top: bar.top; topMargin: 1 } spacing: 10
-                Label_ { height: 28; color: T.dim; font.pixelSize: 13
+                Label_ { height: 28; color: T.dim; font.pixelSize: T.small
                     text: find.text || p.src || p.level ? gcs.fleetCount + " of " + gcs.fleetTotal : gcs.fleetTotal + " lines" }
-                Field { id: find; width: 200; implicitHeight: 28; placeholderText: "Search the log"; onTextChanged: p.apply() } }
+                Field { id: find; width: 200; placeholderText: "Search the log"; onTextChanged: p.apply() }
+                Btn { text: "Copy"; enabled: gcs.fleetCount > 0; onClicked: gcs.copy(gcs.fleetLogText()) } }
             ListView { id: list; property bool follow: true
                 anchors { top: bar.bottom; topMargin: 4; left: parent.left; right: parent.right; bottom: foot.top; bottomMargin: 2 } clip: true; model: gcs.fleetLog
                 onCountChanged: if (follow) Qt.callLater(positionViewAtEnd)
                 onHeightChanged: if (follow) Qt.callLater(positionViewAtEnd)
-                onMovementEnded: follow = atYEnd
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded; onPressedChanged: if (!pressed) list.follow = list.atYEnd }
-                boundsBehavior: Flickable.StopAtBounds
+                onContentYChanged: if (moving || bar_.pressed) follow = atYEnd
+                ScrollBar.vertical: ScrollBar { id: bar_; policy: ScrollBar.AsNeeded }
+                boundsBehavior: Flickable.StopAtBounds; acceptedButtons: Qt.NoButton      // wheel and bar: a drag selects text
                 delegate: Item { id: dl; required property string clock; required property string src; required property string level
-                    required property string state; required property string text; width: list.width; height: 22
-                    Rectangle { width: 3; height: 18; y: 2; x: 4; color: dl.state === "norm" ? "transparent" : T.state(dl.state) }
-                    Label_ { x: 14; height: 22; text: dl.clock; color: T.dim; font.pixelSize: 13 }
-                    Label_ { x: 80; height: 22; width: 96; text: dl.src; color: T.dim; font.pixelSize: 13 }
-                    Label_ { x: 182; height: 22; width: list.width - 196; text: dl.text; font.pixelSize: 13; textFormat: Text.PlainText
+                    required property string state; required property string text; width: list.width; height: 19
+                    Rectangle { width: 3; height: 15; y: 2; x: 4; color: dl.state === "norm" ? "transparent" : T.state(dl.state) }
+                    Label_ { x: 14; height: 19; text: dl.clock; color: T.dim; font.pixelSize: T.small }
+                    Label_ { x: 80; height: 19; width: 96; text: dl.src; color: T.dim; font.pixelSize: T.small }
+                    Label_ { x: 182; height: 19; width: list.width - 196; text: dl.text; font.pixelSize: T.small
                         color: dl.state === "norm" ? T.text : T.state(dl.state) } } }
             Label_ { anchors.centerIn: parent; visible: gcs.fleetTotal === 0; color: T.faint
                 text: gcs.fleetHost.containers && gcs.fleetHost.containers.length ? "No log lines yet" : "This Pi runs no CASTOR containers" }
             Label_ { id: foot; anchors { left: parent.left; right: parent.right; bottom: parent.bottom; leftMargin: 12; bottomMargin: 4 } height: 20
-                text: gcs.fleetSel ? "Kept in " + gcs.fleetDir + "/logs/" + gcs.fleetSel + "/" : ""; color: T.faint; font.pixelSize: 12 }
+                text: gcs.fleetSel ? "Kept in " + gcs.fleetDir + "/logs/" + gcs.fleetSel + "/" : ""; color: T.faint; font.pixelSize: T.small }
             Label_ { anchors { right: parent.right; bottom: parent.bottom; rightMargin: 12; bottomMargin: 4 } height: 20
-                visible: gcs.fleetKey !== ""; text: "This laptop's key: " + gcs.fleetKey; color: T.faint; font.pixelSize: 12 } }
+                visible: gcs.fleetKey !== ""; text: "This laptop's key: " + gcs.fleetKey; color: T.faint; font.pixelSize: T.small } }
     }
 }
