@@ -144,7 +144,7 @@ class Drone(QObject):
 
 class Bridge(QObject):
     topChanged, rtcmChanged, cfgChanged, portsChanged, muteChanged = Signal(), Signal(), Signal(), Signal(), Signal()
-    fleetChanged, fleetSelChanged, fleetDeployChanged = Signal(), Signal(), Signal()
+    fleetChanged, fleetSelChanged, fleetDeployChanged, fleetTeamChanged = Signal(), Signal(), Signal(), Signal()
     spoken = ""
 
     def __init__(self, conn, fconn=None):
@@ -153,6 +153,7 @@ class Bridge(QObject):
         # fleet: host cards and logs from the fleet process (fleet.py), if it runs
         self.fconn, self._fleet, self._fsel, self.fdir, self.fkey = fconn, [], "", "", ""
         self._rels, self._dep = [], ["", ""]        # releases and the deploy status line
+        self._team = {"keys": [], "note": ["", ""], "own": False}     # team keys and their status line
         self.flogs = collections.defaultdict(list)      # host -> [(time key, clock, src, level, text)], sorted
         self.flog = FleetLog()
         if fconn is not None:
@@ -208,6 +209,9 @@ class Bridge(QObject):
                     self._rels = m["releases"] if m.get("releases") is not None else self._rels
                     self._dep = list(m["deploy"]) if m.get("deploy") is not None else self._dep
                     self.fleetDeployChanged.emit()      # its own signal: the release list must not reset every 5 s
+                if m.get("team") is not None and m["team"] != self._team:
+                    self._team = dict(m["team"], note=list(m["team"]["note"]))
+                    self.fleetTeamChanged.emit()
                 if m["hosts"] is not None:
                     self._fleet = [dict(h, color=COLORS[(h.get("slot") or 4) - 1] if 1 <= (h.get("slot") or 0) <= 4 else T_FAINT)
                                    for h in m["hosts"]]
@@ -281,6 +285,23 @@ class Bridge(QObject):
     @Slot()
     def fleetRefresh(self):
         self.fsend("releases")
+
+    @Slot(str)
+    def fleetFcCheck(self, name):
+        """Listen on the Pi's FC port for a few seconds, read-only (pi/fc-check)."""
+        self.fsend("fc", name)
+
+    @Slot(str)
+    def fleetTeamAdd(self, text):
+        self.fsend("team_add", text)
+
+    @Slot(str)
+    def fleetTeamRemove(self, key):
+        self.fsend("team_remove", key)
+
+    @Slot()
+    def fleetTeamWrite(self):
+        self.fsend("team_write")
 
     def fleetSelHost(self):
         return next((h for h in self._fleet if h["name"] == self._fsel), {})
@@ -618,6 +639,8 @@ class Bridge(QObject):
     fleetKey = Property(str, lambda s: s.fkey, notify=fleetChanged)
     fleetReleases = Property("QVariantList", lambda s: s._rels, notify=fleetDeployChanged)
     fleetDeployNote = Property("QVariantList", lambda s: s._dep, notify=fleetDeployChanged)
+    fleetTeam = Property("QVariantList", lambda s: s._team["keys"], notify=fleetTeamChanged)
+    fleetTeamNote = Property("QVariantList", lambda s: s._team["note"], notify=fleetTeamChanged)
     messages = Property(QObject, lambda s: s.proxy, constant=True)
 
 

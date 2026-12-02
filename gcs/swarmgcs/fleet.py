@@ -2,9 +2,10 @@
 
 Runs beside the link process (its own process, its own pipe to the window), so a slow or dead
 SSH connection can never stall the window or the RTK corrections. Watching is read-only. A Pi is
-changed only on a button press: adding this laptop's fleet key, setting the Pi up (sudo, once:
-Docker, robot.yaml, folders, the boot unit) and deploying a release (release.py) through the
-release's castor-update and its update gate on the Pi.
+changed only on a button press: adding this laptop's fleet key, writing the team's keys, setting
+the Pi up (sudo, once: Docker, robot.yaml, folders, the boot unit) and deploying a release
+(release.py) through the release's castor-update and its update gate on the Pi. The FC check
+only listens: pi/fc-check opens the FC's serial port read-only.
 
 Hosts come from fleet.json in the state folder, created on first use with the naming
 convention: drone N is host droneN.local, user droneN, dashboard slot N; the payload is
@@ -15,6 +16,11 @@ The fleet key (<state>/fleet/ssh/id_ed25519, no passphrase, one per laptop) lets
 reach the Pis without the desktop's SSH agent, so it works the same in the container and on
 any laptop. A Pi learns it once, over a connection that already works or with the Pi's
 password, which goes straight to ssh through SSH_ASKPASS and is never stored.
+
+Team keys (<state>/fleet/team_keys, authorized_keys lines) are the people and laptops allowed in
+besides this one. "Write to Pis" puts them in a marked block of each Pi's authorized_keys and
+leaves every other line alone. Until this laptop has its own list it starts from the blocks it
+finds on the Pis, so a new laptop never wipes the others' keys.
 """
 import calendar
 import collections
@@ -38,6 +44,8 @@ INVENTORY = os.path.join(DIR, "fleet.json")
 KNOWN = os.path.join(DIR, "known_hosts")       # host keys trusted from the dashboard
 KEY = os.path.join(DIR, "ssh", "id_ed25519")   # the fleet key, once it exists
 LOGS = os.path.join(DIR, "logs")
+TEAM = os.path.join(DIR, "team_keys")
+BEGIN, END = "# castor-dashboard team keys: begin", "# castor-dashboard team keys: end"
 POLL = 5.0          # s between status probes of one host
 TIMEOUT = 12.0      # s before a probe counts as no answer
 RING = 5000         # log lines kept per host in memory
@@ -131,6 +139,59 @@ def install_script(pub):
             f"printf '%s\\n' {k} >> $f && echo added; fi")
 
 
+KEY_TYPE = re.compile(r"(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp\d+|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)")
+
+
+def key_id(line):
+    """The key itself (its base64) in an authorized_keys line, "" if the line holds none."""
+    p = line.split()
+    return next((p[i + 1] for i, x in enumerate(p[:-1]) if KEY_TYPE.fullmatch(x)), "")
+
+
+def check_key(text):
+    """(line, fingerprint, problem) for a public key pasted into the window."""
+    t = text.strip()
+    if "PRIVATE KEY" in t:
+        return "", "", "That is a private key: paste the line of the .pub file"
+    lines = [x for x in t.splitlines() if x.strip()]
+    if len(lines) != 1:
+        return "", "", "Paste one public key line"
+    try:
+        r = subprocess.run(["ssh-keygen", "-lf", "-"], input=lines[0] + "\n", capture_output=True, text=True, timeout=5)
+        f = r.stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return "", "", "ssh-keygen is missing"
+    if r.returncode != 0 or len(f) < 2 or not key_id(lines[0]):
+        return "", "", "Not an SSH public key"
+    return lines[0].strip(), f[1], ""
+
+
+def read_team(path=TEAM):
+    """This laptop's team key lines, or None while it has no list of its own."""
+    try:
+        with open(path) as f:
+            return [x.strip() for x in f if x.strip() and not x.startswith("#")]
+    except FileNotFoundError:
+        return None
+
+
+def save_team(lines, path=TEAM):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".new", "w") as f:
+        f.write("# Team keys the CASTOR dashboard writes to every Pi (Fleet page, Write to Pis).\n")
+        f.writelines(x + "\n" for x in lines)
+    os.replace(path + ".new", path)
+
+
+def team_script(pub):
+    """Replace the marked block of ~/.ssh/authorized_keys with the lines on stdin. Every other line
+    stays, and this laptop's own key is kept outside the block, so a write never locks it out."""
+    own = f"grep -qsF {shlex.quote(key_id(pub))} $t || printf '%s\\n' {shlex.quote(pub)} >> $t\n" if key_id(pub) else ""
+    return ("umask 077; mkdir -p ~/.ssh && f=~/.ssh/authorized_keys && touch $f && t=$(mktemp ~/.ssh/.authorized_keys.XXXXXX) || exit 1\n"
+            f"awk -v b={shlex.quote(BEGIN)} -v e={shlex.quote(END)} '$0 == b {{s = 1; next}} $0 == e {{s = 0; next}} !s' $f > $t || exit 1\n"
+            f"{own}{{ echo {shlex.quote(BEGIN)}; cat; echo {shlex.quote(END)}; }} >> $t && chmod 600 $t && mv -f $t $f && echo team-written\n")
+
+
 def askpass():
     """A helper ssh runs for the password (SSH_ASKPASS); it prints the variable it is given."""
     p = os.path.join(control_dir(), "askpass")
@@ -180,16 +241,20 @@ echo "model=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null)"
 echo "release=$(sed -n 's/^CASTOR_RELEASE=//p' /var/lib/castor/current/release.env 2>/dev/null)"
 echo "update=$(cat /var/lib/castor/update.status 2>/dev/null)"
 echo "ready=$([ -w /var/lib/castor/releases ] && grep -qs /var/lib/castor/current /etc/systemd/system/castor-stack.service && echo 1 || echo 0)"
+sed -n '/^# castor-dashboard team keys: begin$/,/^# castor-dashboard team keys: end$/p' ~/.ssh/authorized_keys 2>/dev/null | grep -v '^#' | sed 's/^/tk=/'
 docker ps -a --filter label=com.docker.compose.project=castor --format '{{.Names}}|{{.State}}|{{.Status}}|{{.Image}}|{{.Label "org.opencontainers.image.revision"}}|{{.CreatedAt}}' 2>/dev/null | sed 's/^/c=/'
 """
 
 
 def parse_probe(out):
     """PROBE's output -> dict; containers as a list of dicts (the one-shot zenoh-config dropped)."""
-    d, cs = {}, []
+    d, cs, tk = {}, [], []
     for line in out.splitlines():
         k, _, v = line.partition("=")
-        if k == "c":
+        if k == "tk":
+            if v.strip():
+                tk.append(v.strip())
+        elif k == "c":
             p = (v.split("|") + [""] * 6)[:6]
             short = re.sub(r"^castor-|-\d+$", "", p[0])
             if short == "zenoh-config":
@@ -200,6 +265,7 @@ def parse_probe(out):
             d[k] = v.strip()
     order = {c: i for i, c in enumerate(COMPONENTS)}
     d["containers"] = sorted(cs, key=lambda c: order.get(c["short"], 99))
+    d["team"] = tk
     return d
 
 
@@ -298,7 +364,7 @@ def summarize(h, d, ms):
         c["throttled"], c["throttledPast"] = "", ""
     try:
         free, tot = d["disk"].split()
-        c["disk"] = f"{gb(free)} free of {gb(tot)}"
+        c["disk"] = f"{int(free) / 1048576:.1f} of {gb(tot)} free"
         c["diskState"] = "bad" if int(free) < 2 * 1048576 else "warn" if int(free) < 5 * 1048576 else "good"
     except (KeyError, ValueError):
         c["disk"], c["diskState"] = "--", "off"
@@ -429,6 +495,9 @@ class Fleet:
         self.rels, self.changed_rels = [], True     # releases for the window
         self.deploy_note, self.changed_deploy = ("", ""), False
         self.busy = threading.Lock()                # one deploy at a time
+        self.fcs = {}                               # name -> (FC check summary, state)
+        self.team = read_team()                     # None until this laptop has its own list
+        self.team_note, self.changed_team, self.fps = ("", ""), True, {}
         self.changed, self.stop = True, threading.Event()
         os.makedirs(LOGS, exist_ok=True)
         self.pub = ensure_key()
@@ -447,7 +516,7 @@ class Fleet:
         ms = int((time.monotonic() - t0) * 1000)
         if ok:
             d = parse_probe(out)
-            card = dict(h, **summarize(h, d, ms), checked=time.time())
+            card = dict(h, **summarize(h, d, ms), checked=time.time(), teamLines=d["team"])
         else:
             state, text = ssh_error(err)
             card = dict(h, state=state, status=text, containers=[], checked=time.time(), needsPassword="Permission denied" in err)
@@ -458,6 +527,9 @@ class Fleet:
             note = self.notes.get(h["name"])
             if note and time.time() - note[2] < 60:
                 card["note"], card["noteState"] = note[0], note[1]
+            if h["name"] in self.fcs:
+                card["fcCheck"], card["fcCheckState"] = self.fcs[h["name"]]
+            self.team_status(card)
             self.cards[h["name"]] = card
             self.changed = True
         self.follow(h, d)
@@ -530,8 +602,9 @@ class Fleet:
         if r.returncode != 0 or not d.startswith("/"):
             self.say(name, "setup", "Could not copy the setup files: " + ssh_error(r.stderr.decode())[1], "ERROR")
             return self.set_note(name, "Set up failed: see the log", "bad")
+        uart = h.get("role", "drone") == "drone" and hw == "rpi5"     # the FC's TELEM port on GPIO 14/15
         run = (f"sudo -S -p '' bash {d}/setup --user {shlex.quote(h['user'])} --dir {d}"
-               f"{' --replace-robot' if replace else ''} 2>&1; rc=$?; rm -rf {d}; echo setup-exit=$rc")
+               f"{' --replace-robot' if replace else ''}{' --uart' if uart else ''} 2>&1; rc=$?; rm -rf {d}; echo setup-exit=$rc")
         p = subprocess.Popen(ssh_cmd(h, run), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, errors="replace")
         try:
@@ -539,22 +612,158 @@ class Fleet:
             p.stdin.close()
         except OSError:
             pass
-        rc, wrong = None, False
+        rc, wrong, reboot = None, False, False
         for line in p.stdout:
             if line.startswith("setup-exit="):
                 rc = int(line.split("=", 1)[1] or 1)
                 continue
             wrong = wrong or "incorrect password" in line or "Sorry, try again" in line
+            reboot = reboot or "reboot the Pi" in line
             self.say(name, "setup", line)
         p.wait()
         # The docker group applies to new logins only: close the shared connection.
         subprocess.run(["ssh", "-o", f"ControlPath={control_dir()}/%C", "-O", "exit", f"{h['user']}@{h['host']}"],
                        capture_output=True, timeout=10)
-        if rc == 0:
+        if rc == 0 and reboot:
+            self.set_note(name, "Set up done: reboot the Pi for the FC port", "warn")
+        elif rc == 0:
             self.set_note(name, "Set up done", "good")
         else:
             self.set_note(name, "Wrong password" if wrong else "Set up failed: see the log", "bad")
         self.probe(h)
+
+    # ---- FC check: listens on the FC's serial port, read-only (pi/fc-check)
+    def set_fc(self, name, text, state):
+        with self.lock:
+            self.fcs[name] = (text, state)
+            if name in self.cards:
+                self.cards[name] = dict(self.cards[name], fcCheck=text, fcCheckState=state)
+            self.changed = True
+
+    def fc_check(self, name):
+        h, c = self.host(name), self.cards.get(name, {})
+        if not h:
+            return
+        if c.get("ms") is None:
+            return self.set_fc(name, "Pi offline", "off")
+        self.set_fc(name, "listening...", "warn")
+        self.say(name, "fc", f"FC check on {h['title']}: listening on the FC port, read-only")
+        try:
+            with open(os.path.join(release.PI, "fc-check"), "rb") as f:
+                r = subprocess.run(ssh_cmd(h, "python3 - --seconds 5"), input=f.read(), capture_output=True, timeout=60)
+            out, err = r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace")
+        except subprocess.TimeoutExpired:
+            out, err = "", "timed out"
+        res = None
+        for line in out.splitlines():
+            if line.startswith("result="):
+                try:
+                    res = json.loads(line[7:])
+                except ValueError:
+                    pass
+            elif line.strip():
+                self.say(name, "fc", line, "WARN" if line.startswith(("warning", "note")) else "")
+        if not res:
+            self.say(name, "fc", "FC check did not finish: " + ((err.strip().splitlines() or ["no output"])[-1]), "ERROR")
+            return self.set_fc(name, "check failed: see the log", "bad")
+        self.set_fc(name, res.get("summary", "?"), res.get("state", "off"))
+
+    # ---- team keys: one list on this laptop, written to a marked block on every Pi
+    def team_lines(self):
+        """This laptop's list; until it has one, every key found in the Pis' blocks."""
+        if self.team is not None:
+            return list(self.team)
+        seen, out = set(), []
+        for c in list(self.cards.values()):
+            for line in c.get("teamLines", []):
+                k = key_id(line)
+                if k and k not in seen:
+                    seen.add(k)
+                    out.append(line)
+        return out
+
+    def team_status(self, card):
+        """The card's "Team keys" row (caller holds the lock)."""
+        if card.get("ms") is None:
+            return
+        have = {key_id(x) for x in card.get("teamLines", [])}
+        want = {key_id(x) for x in self.team_lines()}
+        if not have and not want:
+            card["team"], card["teamState"] = "", ""
+        elif have == want:
+            card["team"], card["teamState"] = f"{len(want)}, up to date", "good"
+        else:
+            add, rem = len(want - have), len(have - want)
+            card["team"] = ", ".join(x for x in (f"{add} to add" if add else "", f"{rem} to remove" if rem else "") if x)
+            card["teamState"] = "warn"
+
+    def team_view(self):
+        """The list for the window: [{key, title, fp}]."""
+        rows = []
+        for line in self.team_lines():
+            k = key_id(line)
+            if k not in self.fps:
+                f = subprocess.run(["ssh-keygen", "-lf", "-"], input=line + "\n", capture_output=True, text=True).stdout.split()
+                self.fps[k] = f[1] if len(f) > 1 else ""
+            comment = line.split(k, 1)[1].strip()
+            rows.append({"key": k, "title": comment or self.fps[k][7:19], "fp": self.fps[k]})
+        return rows
+
+    def set_team(self, lines, text, state):
+        with self.lock:
+            if lines is not None:
+                self.team = lines
+                for c in self.cards.values():
+                    self.team_status(c)
+                self.changed = True
+            self.team_note, self.changed_team = (text, state), True
+        if lines is not None:
+            try:
+                save_team(lines)
+            except OSError as e:
+                self.set_team(None, f"Could not save the list: {e}", "bad")
+
+    def team_add(self, text):
+        line, fp, problem = check_key(text)
+        if problem:
+            return self.set_team(None, problem, "bad")
+        lines = self.team_lines()
+        if key_id(line) in {key_id(x) for x in lines}:
+            return self.set_team(None, "That key is in the list already", "warn")
+        self.set_team(lines + [line], f"Added {line.split(key_id(line), 1)[1].strip() or fp}: Write to Pis to apply it", "warn")
+
+    def team_remove(self, kid):
+        lines = self.team_lines()
+        self.set_team([x for x in lines if key_id(x) != kid], "Removed: Write to Pis to apply it", "warn")
+
+    def team_write(self):
+        """Write the list to every Pi that answers; the others keep theirs until the next write."""
+        lines = self.team_lines()
+        hosts = [h for h in self.hosts if self.cards.get(h["name"], {}).get("ms") is not None]
+        if not hosts:
+            return self.set_team(None, "No Pi answers", "bad")
+        self.set_team(None, f"Writing {len(lines)} keys...", "warn")
+        res = {}
+
+        def one(h):
+            try:
+                r = subprocess.run(ssh_cmd(h, team_script(self.pub)), input="".join(x + "\n" for x in lines),
+                                   capture_output=True, text=True, timeout=25)
+                res[h["name"]] = "team-written" in r.stdout
+            except subprocess.TimeoutExpired:
+                res[h["name"]] = False
+            self.probe(h)
+        ts = [threading.Thread(target=one, args=(h,)) for h in hosts]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        ok = [h["title"] for h in hosts if res.get(h["name"])]
+        bad = [h["title"] for h in self.hosts if not res.get(h["name"])]
+        if self.team is None:
+            self.set_team(lines, "", "")        # the list this laptop adopted is its own from now on
+        self.set_team(None, f"Written to {', '.join(ok) or 'no Pi'}" + (f"; not to {', '.join(bad)}" if bad else ""),
+                      "good" if not bad else "warn")
 
     def set_deploy(self, text, state):
         with self.lock:
@@ -740,7 +949,8 @@ class Fleet:
             threading.Thread(target=self.poller, args=(h, i * 0.7), daemon=True).start()
         self.releases(online=False)
         threading.Thread(target=self.releases, daemon=True).start()
-        actions = {"trust": self.trust, "access": self.access, "setup": self.setup, "deploy": self.deploy, "releases": self.releases}
+        actions = {"trust": self.trust, "access": self.access, "setup": self.setup, "deploy": self.deploy, "releases": self.releases,
+                   "fc": self.fc_check, "team_add": self.team_add, "team_remove": self.team_remove, "team_write": self.team_write}
         try:
             while True:
                 if select.select([self.conn], [], [], 0.3)[0]:
@@ -757,11 +967,15 @@ class Fleet:
                     cards = [dict(self.cards[h["name"]]) for h in self.hosts] if self.changed else None
                     rels = list(self.rels) if self.changed_rels else None
                     dep = self.deploy_note if self.changed_deploy else None
-                    self.changed = self.changed_rels = self.changed_deploy = False
-                if cards is not None or logs or rels is not None or dep is not None:
+                    team = cards is not None or self.changed_team
+                    note = self.team_note
+                    self.changed = self.changed_rels = self.changed_deploy = self.changed_team = False
+                # the key list follows the cards: until this laptop has its own, it comes from the Pis
+                team = {"keys": self.team_view(), "note": note, "own": self.team is not None} if team else None
+                if cards is not None or logs or rels is not None or dep is not None or team is not None:
                     try:
                         self.conn.send({"hosts": cards, "logs": logs, "dir": DIR, "key": self.key_info,
-                                        "releases": rels, "deploy": dep})
+                                        "releases": rels, "deploy": dep, "team": team})
                     except (OSError, BrokenPipeError):
                         break
         finally:

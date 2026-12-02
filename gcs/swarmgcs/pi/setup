@@ -3,35 +3,40 @@
 # dashboard's "Set up" copies this, robot.yaml and castor-stack.service to the Pi and
 # runs it with sudo; it is safe to run again (each step is skipped if already done).
 #
-#   sudo bash setup --user NAME --dir DIR [--replace-robot]
+#   sudo bash setup --user NAME --dir DIR [--replace-robot] [--uart]
 #
-#   --user NAME       the login the dashboard uses (joins the docker group)
+#   --user NAME       the login the dashboard uses (joins the docker and dialout groups)
 #   --dir DIR         where robot.yaml and castor-stack.service were copied
 #   --replace-robot   replace an existing /etc/castor/robot.yaml (a dated backup is kept)
+#   --uart            Pi 5 drone: enable UART0 on GPIO 14/15 (/dev/ttyAMA0, the FC's TELEM
+#                     port) in /boot/firmware/config.txt if no uart0 overlay is there yet
 #
 # What it does:
 #   1. installs Docker Engine + the compose plugin from Docker's apt repo (needs internet once)
 #   2. sets Docker's log driver to local (rotated) if /etc/docker/daemon.json does not exist
-#   3. adds NAME to the docker group, so deploys need no sudo
+#   3. adds NAME to the docker group (deploys need no sudo) and dialout (the read-only FC check)
 #   4. installs /etc/castor/robot.yaml (kept if it exists) and stack.env (kept if it exists)
 #   5. creates /run/castor (tmpfiles), /var/log/castor, /var/lib/castor/{models,releases}
 #   6. installs castor-stack.service (enabled: starts the current release at boot, never
 #      pulls) and links /usr/local/bin/castor-update to the current release's script;
 #      removes the old checkout-based castor-update unit if present
+#   7. with --uart: the uart0 overlay (a dated backup of config.txt; applies after a reboot)
 #
-# It does not pull images, start the stack, or touch the flight controller.
+# It does not pull images, start the stack, reboot, or talk to the flight controller.
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
 USER_NAME=""
 DIR=""
 REPLACE=0
+UART=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --user) USER_NAME="$2"; shift 2 ;;
         --dir) DIR="$2"; shift 2 ;;
         --replace-robot) REPLACE=1; shift ;;
-        -h|--help) sed -n '2,22p' "$0" | sed 's/^# \?//'; exit 0 ;;
+        --uart) UART=1; shift ;;
+        -h|--help) sed -n '2,25p' "$0" | sed 's/^# \?//'; exit 0 ;;
         *) echo "setup: unknown option '$1'" >&2; exit 1 ;;
     esac
 done
@@ -63,7 +68,8 @@ else
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$ID $VERSION_CODENAME stable" \
         > /etc/apt/sources.list.d/docker.list
     apt-get update -q
-    apt-get install -y -q docker-ce docker-ce-cli containerd.io docker-compose-plugin
+    # dpkg's "Reading database ... N%" progress would fill the dashboard's log
+    apt-get install -y -q docker-ce docker-ce-cli containerd.io docker-compose-plugin 2>&1 | { grep -v '^(Reading database' || true; }
     systemctl enable --now docker
     echo "    installed: $(docker --version)"
 fi
@@ -74,13 +80,15 @@ if [ ! -f /etc/docker/daemon.json ]; then
     echo "    /etc/docker/daemon.json: local log driver (rotated)"
 fi
 
-say "docker group"
-if id -nG "$USER_NAME" | tr ' ' '\n' | grep -qx docker; then
-    echo "    $USER_NAME is already in it"
-else
-    usermod -aG docker "$USER_NAME"
-    echo "    added $USER_NAME (applies to new logins)"
-fi
+say "Groups"
+for g in docker dialout; do
+    if id -nG "$USER_NAME" | tr ' ' '\n' | grep -qx "$g"; then
+        echo "    $USER_NAME is already in $g"
+    else
+        usermod -aG "$g" "$USER_NAME"
+        echo "    added $USER_NAME to $g (applies to new logins)"
+    fi
+done
 
 say "/etc/castor"
 mkdir -p /etc/castor
@@ -126,4 +134,18 @@ systemctl daemon-reload
 systemctl enable castor-stack.service >/dev/null 2>&1
 echo "    castor-stack enabled (starts the current release at boot, never pulls)"
 [ -d /opt/castor/src ] && echo "    note: /opt/castor/src (the old castor-main checkout) is no longer used"
+
+if [ "$UART" -eq 1 ]; then
+    say "FC serial port"
+    cfg=/boot/firmware/config.txt
+    if [ ! -f "$cfg" ]; then
+        echo "    $cfg not found; enable UART0 (GPIO 14/15) by hand"
+    elif grep -qE '^[[:space:]]*dtoverlay=uart0(-pi5)?([[:space:],]|$)' "$cfg"; then
+        echo "    UART0 already enabled in $cfg"
+    else
+        cp -p "$cfg" "$cfg.bak-$(date +%Y%m%d-%H%M%S)"
+        printf '\n[all]\n# CASTOR: UART0 on GPIO 14/15 = /dev/ttyAMA0, the FC'"'"'s TELEM port\ndtoverlay=uart0-pi5\n' >> "$cfg"
+        echo "    UART0 enabled in $cfg (old one kept as .bak-*): reboot the Pi for /dev/ttyAMA0"
+    fi
+fi
 say "Done"
