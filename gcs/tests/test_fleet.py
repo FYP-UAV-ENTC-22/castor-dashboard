@@ -37,7 +37,7 @@ def test_probe_and_card():
     c = fleet.summarize({"name": "drone1"}, d, 240)
     assert c["wifi"] == "castor-wifi, 63 %" and c["temp"] == "51 °C" and c["tempState"] == "good"
     assert c["throttled"] == "" and c["throttledPast"] == "under-voltage, throttled"     # 0x50000: earlier, not now
-    assert c["stack"] == "4 of 5 running" and c["stackState"] == "warn" and c["state"] == "warn"
+    assert c["stack"] == "4 of 5 running, old install" and c["stackState"] == "warn" and c["state"] == "warn"
     assert c["rev"] == "957c664865de, cf39caa8ee7d"
     assert c["gate"] == "allow, IDLE" and c["gateState"] == "good"
     assert c["robot"] == "id 1, /drone1" and c["fc"] == "off" and c["tag"] == "main"
@@ -48,8 +48,8 @@ def test_card_edge_cases():
     base = fleet.parse_probe("now=100\ngate=allow 80 IDLE\ndocker=none\nthrottled=0\ntemp=82000\n")
     c = fleet.summarize({"name": "x"}, base, 10)
     assert c["gate"] == "allow, IDLE (20 s old)" and c["gateState"] == "off"          # stale gate never counts
-    assert c["stack"] == "No Docker" and c["throttled"] == "" and c["state"] == "bad"     # 82 °C
-    c = fleet.summarize({"name": "x"}, fleet.parse_probe("docker=29\nthrottled=4\n"), 10)
+    assert c["stack"] == "No Docker, not set up" and c["throttled"] == "" and c["state"] == "bad"     # 82 °C
+    c = fleet.summarize({"name": "x"}, fleet.parse_probe("docker=29\nthrottled=4\nready=1\n"), 10)
     assert c["stack"] == "No CASTOR stack" and c["throttled"] == "throttled now" and c["state"] == "warn"
 
 
@@ -110,6 +110,27 @@ def test_key_install_and_check(tmp_path):
     ak.write_text("ssh-rsa AAAAB3other kiran@laptop")                       # last line without a newline
     assert sh(fleet.install_script(pub)) == "added"
     assert ak.read_text().splitlines() == ["ssh-rsa AAAAB3other kiran@laptop", pub]
+
+
+def test_setup_fields():
+    assert fleet.hardware("Raspberry Pi 5 Model B Rev 1.1") == "rpi5" and fleet.hardware("Raspberry Pi 4 Model B Rev 1.5") == "rpi4"
+    assert fleet.hardware("") == "" and fleet.hardware("Raspberry Pi 3 Model B") == ""
+    hosts = {h["name"]: h for h in map(fleet.normalize, fleet.DEFAULT)}
+    y = fleet.robot_yaml(hosts["drone2"], "rpi5")
+    for line in ("  id: 2 ", "  namespace: drone2\n", "  hardware: rpi5\n", "  size: 3 ", "  index: 1 ", "  enabled: false ", "  role: drone\n"):
+        assert line in y, line
+    y = fleet.robot_yaml(hosts["payload"], "rpi4")
+    for line in ("  id: 4 ", "  namespace: payload\n", "  size: 1 ", "  index: 0 ", "  role: payload\n"):
+        assert line in y, line
+    assert "  enabled: true " in fleet.robot_yaml(dict(hosts["drone1"], fc=True), "rpi5")
+    d = fleet.parse_probe(PROBE_OUT + "model=Raspberry Pi 5 Model B Rev 1.1\nrelease=986c805f6069\nready=1\nupdate=ok 986c805f6069 1796165100 deploy\n"
+                          "deploy=2026-12-02T11:00:00+05:30 drone1 release=986c805f6069 zenoh-bridge unchanged  sha256:87c4\n")
+    c = fleet.summarize({"name": "drone1"}, d, 10)
+    assert c["ready"] and c["tag"] == "986c805f6069" and c["hardware"] == "rpi5" and c["update"] == "ok (deploy of 986c805f6069)"
+    assert c["deploy"] == "2026-12-02 11:00  release 986c805f6069" and c["stack"] == "4 of 5 running"
+    c = fleet.summarize({"name": "drone1"}, fleet.parse_probe(PROBE_OUT + "ready=0\n"), 10)
+    assert c["stack"] == "4 of 5 running, old install" and not c["ready"]
+    assert fleet.summarize({"name": "x"}, fleet.parse_probe("docker=none\nready=0\n"), 10)["stack"] == "No Docker, not set up"
 
 
 def test_fleet_log_filter():

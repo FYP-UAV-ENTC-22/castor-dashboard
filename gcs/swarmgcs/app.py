@@ -144,7 +144,7 @@ class Drone(QObject):
 
 class Bridge(QObject):
     topChanged, rtcmChanged, cfgChanged, portsChanged, muteChanged = Signal(), Signal(), Signal(), Signal(), Signal()
-    fleetChanged, fleetSelChanged = Signal(), Signal()
+    fleetChanged, fleetSelChanged, fleetDeployChanged = Signal(), Signal(), Signal()
     spoken = ""
 
     def __init__(self, conn, fconn=None):
@@ -152,6 +152,7 @@ class Bridge(QObject):
         self.conn, self.s, self.cfg = conn, None, config.load()
         # fleet: host cards and logs from the fleet process (fleet.py), if it runs
         self.fconn, self._fleet, self._fsel, self.fdir, self.fkey = fconn, [], "", "", ""
+        self._rels, self._dep = [], ["", ""]        # releases and the deploy status line
         self.flogs = collections.defaultdict(list)      # host -> [(time key, clock, src, level, text)], sorted
         self.flog = FleetLog()
         if fconn is not None:
@@ -203,6 +204,10 @@ class Bridge(QObject):
             while self.fconn.poll():
                 m = self.fconn.recv()
                 self.fdir, self.fkey = m.get("dir", self.fdir), m.get("key", self.fkey)
+                if m.get("releases") is not None or m.get("deploy") is not None:
+                    self._rels = m["releases"] if m.get("releases") is not None else self._rels
+                    self._dep = list(m["deploy"]) if m.get("deploy") is not None else self._dep
+                    self.fleetDeployChanged.emit()      # its own signal: the release list must not reset every 5 s
                 if m["hosts"] is not None:
                     self._fleet = [dict(h, color=COLORS[(h.get("slot") or 4) - 1] if 1 <= (h.get("slot") or 0) <= 4 else T_FAINT)
                                    for h in m["hosts"]]
@@ -252,14 +257,30 @@ class Bridge(QObject):
             except OSError:
                 pass
 
+    def fsend(self, *cmd):
+        if self.fconn is not None:
+            try:
+                self.fconn.send(cmd)
+            except OSError:
+                pass
+
     @Slot(str, str)
     def fleetAccess(self, name, password):
         """Add this laptop's fleet key to a Pi; the password (if any) goes to the fleet process only."""
-        if self.fconn is not None:
-            try:
-                self.fconn.send(("access", name, password))
-            except OSError:
-                pass
+        self.fsend("access", name, password)
+
+    @Slot(str, str, bool)
+    def fleetSetup(self, name, password, replace):
+        """Set a Pi up with sudo; the password goes to the fleet process only."""
+        self.fsend("setup", name, password, replace)
+
+    @Slot("QVariantList", str)
+    def fleetDeploy(self, names, rid):
+        self.fsend("deploy", [str(n) for n in names], rid)
+
+    @Slot()
+    def fleetRefresh(self):
+        self.fsend("releases")
 
     def fleetSelHost(self):
         return next((h for h in self._fleet if h["name"] == self._fsel), {})
@@ -595,6 +616,8 @@ class Bridge(QObject):
     fleetTotal = Property(int, lambda s: len(s.flogs[s._fsel]) if s._fsel else 0, notify=fleetSelChanged)
     fleetDir = Property(str, lambda s: s.fdir, notify=fleetChanged)
     fleetKey = Property(str, lambda s: s.fkey, notify=fleetChanged)
+    fleetReleases = Property("QVariantList", lambda s: s._rels, notify=fleetDeployChanged)
+    fleetDeployNote = Property("QVariantList", lambda s: s._dep, notify=fleetDeployChanged)
     messages = Property(QObject, lambda s: s.proxy, constant=True)
 
 

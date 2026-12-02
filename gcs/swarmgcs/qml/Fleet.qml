@@ -6,7 +6,9 @@ Item {
     id: p
     property string src: ""
     property string level: ""
+    property var targets: []          // hosts chosen for the next deploy
     function apply() { gcs.fleetFilter(p.src, p.level, find.text) }
+    function toggle(n) { p.targets = p.targets.indexOf(n) >= 0 ? p.targets.filter(x => x !== n) : p.targets.concat([n]) }
     ColumnLayout { anchors { fill: parent; margins: 8 } spacing: 8
         RowLayout { Layout.fillWidth: true; Layout.preferredHeight: 404; Layout.maximumHeight: 404; spacing: 8
             // keyed by count, not by the list: a new snapshot every few seconds must not rebuild
@@ -16,6 +18,23 @@ Item {
                     Layout.fillWidth: true; Layout.fillHeight: true; Layout.preferredWidth: 1
                     onPicked: { p.src = ""; gcs.fleetSelect(h.name); p.apply() } } }
             Label_ { visible: gcs.fleet.length === 0; Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; text: "Looking for the fleet..."; color: T.dim } }
+        // deploy: a release (castor-main build, every image by digest) to the chosen Pis
+        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 44; color: T.panel; border.color: T.line; radius: 4
+            Row { id: dep; x: 12; anchors.verticalCenter: parent.verticalCenter; spacing: 8
+                Label_ { text: "Release"; font.weight: Font.DemiBold; height: 32 }
+                Combo { id: rel; width: 360
+                    model: gcs.fleetReleases.map(r => ({ text: r.id + "  " + r.title + (r.made ? "" : "   (not made yet)"), value: r.id })) }
+                Btn { text: "Refresh"; onClicked: gcs.fleetRefresh() }
+                Item { width: 8; height: 1 }
+                Label_ { text: "to"; height: 32; color: T.dim }
+                Repeater { model: gcs.fleet.length
+                    Chip { required property int index; readonly property var hh: gcs.fleet[index] || ({}); y: 3
+                        text: hh.title || ""; on: p.targets.indexOf(hh.name) >= 0; onClicked: p.toggle(hh.name) } }
+                Btn { primary: true; text: "Deploy"; enabled: rel.currentIndex >= 0 && p.targets.length > 0
+                    onClicked: gcs.fleetDeploy(p.targets, rel.currentValue) } }
+            Label_ { anchors { left: dep.right; leftMargin: 16; right: parent.right; rightMargin: 12; verticalCenter: parent.verticalCenter } height: 32
+                text: gcs.fleetDeployNote[0] || "Pis pull first; they restart only if every pull worked"; font.pixelSize: 13
+                color: gcs.fleetDeployNote[1] ? T.state(gcs.fleetDeployNote[1]) : T.faint } }
         Rectangle { Layout.fillWidth: true; Layout.fillHeight: true; color: T.panel; border.color: T.line; radius: 4; clip: true
             Row { id: bar; x: 12; y: 6; height: 30; spacing: 2
                 Label_ { text: "Log  " + (gcs.fleetHost.title || ""); font.weight: Font.DemiBold; height: 30; width: 104 }

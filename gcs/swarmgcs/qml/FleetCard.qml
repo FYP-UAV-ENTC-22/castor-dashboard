@@ -17,7 +17,9 @@ Rectangle {
         ["Images", c.h.tag ? c.h.tag + (c.h.rev ? "  " + c.h.rev : "") : c.h.rev, ""],
         ["Robot", c.h.robot ? c.h.robot + (c.h.fc ? ", FC link " + c.h.fc : "") : "", ""],
         ["Update gate", c.h.gate, c.h.gateState],
-        ["Last deploy", c.h.deploy, ""]]
+        // castor-update's own status while it runs or after it failed; else the deployment log
+        ["Last deploy", c.h.update && c.h.update.indexOf("ok") !== 0 ? c.h.update : c.h.deploy,
+         (c.h.update || "").indexOf("failed") === 0 ? "bad" : (c.h.update || "").indexOf("running") === 0 ? "warn" : ""]]
     color: T.panel; radius: 4; clip: true
     border.color: c.selected ? T.lineHi : T.line; border.width: c.selected ? 2 : 1
     Rectangle { width: parent.width; height: 4; radius: 2; color: c.h.color || T.faint }
@@ -43,8 +45,18 @@ Rectangle {
                 color: c.h.note ? T.state(c.h.noteState) : parent.add ? T.primary : T.text; font.underline: parent.add
                 MouseArea { anchors.fill: parent; enabled: parent.parent.add; cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                     onClicked: gcs.fleetAccess(c.h.name, "") } } }
-        Rectangle { visible: (c.h.containers || []).length > 0; width: parent.width; height: 1; color: T.line }
-        Repeater { model: c.h.containers || []
+        // a Pi that answers but is not set up for releases (new, or the old checkout install)
+        Column { id: su; visible: c.up && !c.h.ready; width: parent.width; spacing: 6
+            Rectangle { width: parent.width; height: 1; color: T.line }
+            Label_ { width: parent.width; wrapMode: Text.WordWrap; elide: Text.ElideNone; font.pixelSize: 12; color: T.dim
+                text: "Set up for releases (sudo, once): Docker, robot.yaml as " + (c.h.title || "") + ", folders, the boot unit." }
+            Row { spacing: 6
+                Field { id: spw; width: c.width - 34 - sbtn.width; echoMode: TextInput.Password; placeholderText: (c.h.user || "") + "'s password"
+                    onAccepted: if (sbtn.enabled) sbtn.clicked() }
+                Btn { id: sbtn; text: "Set up"; enabled: spw.text !== ""; onClicked: { gcs.fleetSetup(c.h.name, spw.text, rep.on); spw.text = "" } } }
+            Chip { id: rep; visible: !!c.h.robot; y: 0; text: rep.on ? "Replace its robot.yaml: yes" : "Replace its robot.yaml: no"; onClicked: rep.on = !rep.on } }
+        Rectangle { visible: !su.visible && (c.h.containers || []).length > 0; width: parent.width; height: 1; color: T.line }
+        Repeater { model: su.visible ? [] : c.h.containers || []
             Item { required property var modelData; width: parent.width; height: 18
                 Rectangle { width: 8; height: 8; radius: 4; anchors.verticalCenter: parent.verticalCenter
                     color: T.state(modelData.state === "running" ? "good" : modelData.state === "exited" || modelData.state === "dead" ? "bad" : "warn") }
