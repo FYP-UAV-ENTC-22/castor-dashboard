@@ -4,7 +4,7 @@ The CASTOR ground station, checked out by [castor-main](https://github.com/FYP-U
 
 | Folder | Contents |
 |---|---|
-| `gcs/` | Ground station application |
+| `gcs/` | Ground station application; `gcs/swarmgcs/pi/` holds what it installs on a Pi (`setup`, `castor-update`, `castor-stack.service`) |
 | `docker/` | The dashboard image (`Dockerfile`, `entrypoint.sh`) |
 | `scripts/` | `run_dashboard.sh` (pull and start the image), `build_image.sh` |
 | `firmware/multisik/` | Multipoint SiK 2.6 firmware source used on the HM-TRP radios |
@@ -39,7 +39,7 @@ Build the image yourself: `scripts/build_image.sh`, then
 
 ## Fleet page
 
-Watches every CASTOR Pi over SSH, read-only: Wi-Fi, temperature, power, disk, the
+Watches every CASTOR Pi over SSH: Wi-Fi, temperature, power, disk, the
 running containers and their image revision, the update gate and the last deploy,
 plus a log view per Pi (all its containers, filter by container or level, search).
 The logs are also kept in `~/.castor/fleet/logs/<name>/<date>.log`.
@@ -58,8 +58,38 @@ the page. The "Laptop key" row says whether a Pi has it. If it does not, "add it
 copies the key over the connection that already works (for example your own key in
 the SSH agent). A Pi that accepts no key of this laptop shows a password field
 instead: the password goes to ssh once and is not stored. After that the dashboard
-reaches the Pi with no agent and no password. Adding the key is the only thing the
-Fleet page writes on a Pi.
+reaches the Pi with no agent and no password.
+
+### Set up a Pi, deploy a release
+
+A Pi changes only when you press one of these.
+
+**Set up** (on the card of a Pi that is not set up yet, once per Pi; asks for the
+Pi user's password, which goes to `sudo` and is not stored) runs
+`gcs/swarmgcs/pi/setup` on the Pi: Docker Engine if missing (needs internet once),
+the docker group, `/etc/castor/robot.yaml` written from the naming convention (drone
+N: id N, namespace `droneN`, team slot N-1; the payload: role `payload`; the FC link
+off), `stack.env`, `/var/lib/castor/{models,releases}` and `castor-stack.service`,
+which starts the deployed release at boot and never pulls. An existing robot.yaml is
+kept unless you choose to replace it (a dated backup stays). fleet.json may set
+`id`, `namespace`, `team_size`, `team_index`, `hardware` and `fc` per host.
+
+**A release** is one castor-main commit whose images CI built (every push to main
+tags all four components `sha-<rev>`): the four images and the zenoh bridge, each by
+digest, the stack's compose file at that commit and the Pi scripts. The strip under
+the cards lists the commits that have a complete image set; the dashboard makes the
+release (`~/.castor/releases/castor-release-<rev>.tar.gz`, a few KB) the first time
+you deploy it.
+
+**Deploy** sends the release to the chosen Pis in two steps: every Pi copies it to
+`/var/lib/castor/releases/<rev>/` and pulls its images; only if all of them succeed
+do they restart. Each Pi runs the release's own `castor-update` there, which refuses
+unless the update gate (written by the system container) says `allow`, restarts only
+the containers whose image changed, points `/var/lib/castor/current` at the release
+and logs to `/var/log/castor/deployments.log`. It runs detached on the Pi, so a
+Wi-Fi drop does not stop it. Output shows in the Pi's log view as `setup` and
+`deploy` lines. On a Pi, `castor-update --check` shows what would change and
+`castor-update <rev>` deploys by hand (`--force` skips the gate, for recovery only).
 
 Native, without Docker:
 

@@ -1,10 +1,10 @@
 """Fleet process: watches every CASTOR Pi over SSH and follows its container logs.
 
 Runs beside the link process (its own process, its own pipe to the window), so a slow or dead
-SSH connection can never stall the window or the RTK corrections. Read-only, apart from one
-thing done only on a button press: adding this laptop's fleet key to a Pi's authorized_keys. It
-never restarts, updates or configures the stack. Deploying comes later, through castor-update and
-its update gate on the Pi.
+SSH connection can never stall the window or the RTK corrections. Watching is read-only. A Pi is
+changed only on a button press: adding this laptop's fleet key, setting the Pi up (sudo, once:
+Docker, robot.yaml, folders, the boot unit) and deploying a release (release.py) through the
+release's castor-update and its update gate on the Pi.
 
 Hosts come from fleet.json in the state folder, created on first use with the naming
 convention: drone N is host droneN.local, user droneN, dashboard slot N; the payload is
@@ -18,6 +18,7 @@ password, which goes straight to ssh through SSH_ASKPASS and is never stored.
 """
 import calendar
 import collections
+import io
 import json
 import os
 import re
@@ -25,8 +26,11 @@ import select
 import shlex
 import socket
 import subprocess
+import tarfile
 import threading
 import time
+
+from . import release
 
 STATE = os.environ.get("CASTOR_STATE_DIR") or os.path.expanduser("~/.castor")
 DIR = os.path.join(STATE, "fleet")
@@ -172,6 +176,10 @@ echo "fc=$(awk '/^fc:/{f=1} f&&/^  enabled:/{print $2; exit}' /etc/castor/robot.
 echo "gate=$(cat /run/castor/update_gate 2>/dev/null)"
 echo "deploy=$(tail -n 1 /var/log/castor/deployments.log 2>/dev/null)"
 echo "docker=$(docker info --format '{{.ServerVersion}}' 2>/dev/null || echo none)"
+echo "model=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null)"
+echo "release=$(sed -n 's/^CASTOR_RELEASE=//p' /var/lib/castor/current/release.env 2>/dev/null)"
+echo "update=$(cat /var/lib/castor/update.status 2>/dev/null)"
+echo "ready=$([ -w /var/lib/castor/releases ] && grep -qs /var/lib/castor/current /etc/systemd/system/castor-stack.service && echo 1 || echo 0)"
 docker ps -a --filter label=com.docker.compose.project=castor --format '{{.Names}}|{{.State}}|{{.Status}}|{{.Image}}|{{.Label "org.opencontainers.image.revision"}}|{{.CreatedAt}}' 2>/dev/null | sed 's/^/c=/'
 """
 
@@ -193,6 +201,74 @@ def parse_probe(out):
     order = {c: i for i, c in enumerate(COMPONENTS)}
     d["containers"] = sorted(cs, key=lambda c: order.get(c["short"], 99))
     return d
+
+
+def hardware(model):
+    """robot.yaml's hardware value from /proc/device-tree/model ("" if not a Pi 4 or 5)."""
+    m = re.match(r"Raspberry Pi ([45])\b", model or "")
+    return f"rpi{m.group(1)}" if m else ""
+
+
+def robot_yaml(h, hw):
+    """robot.yaml for a host, from the naming convention (fleet.json may override id, namespace,
+    team_size, team_index, fc). The FC link stays off unless fc: true: nothing talks to a flight
+    controller until someone decides it should."""
+    payload = h.get("role") == "payload"
+    slot = h.get("slot") or 1
+    rid = h.get("id", slot)
+    ns = h.get("namespace", h["name"])
+    size = h.get("team_size", 1 if payload else 3)
+    idx = h.get("team_index", 0 if payload else slot - 1)
+    fc = "true" if h.get("fc") else "false"
+    role = "payload" if payload else "drone"
+    return f"""# /etc/castor/robot.yaml: who this host is, written by the CASTOR dashboard's "Set up".
+# Every CASTOR container mounts it read-only. `castor-config check` (in any CASTOR
+# container) validates it; unknown keys are errors.
+
+robot:
+  id: {rid}                  # unique in the fleet, >= 1; should match the FC's MAV_SYS_ID
+  namespace: {ns}
+  hardware: {hw}
+
+team:
+  size: {size}                # agents the deployed policy was trained for
+  index: {idx}               # this robot's slot, 0..size-1
+
+ros:
+  domain_id: 20
+
+fc:
+  enabled: {fc}         # true once the FC link is wanted
+  transport: serial
+  device: /dev/ttyAMA0
+  baud: 921600
+  udp_port: 8888
+  px4_namespace: ""
+
+mavlink:
+  enabled: false
+  device: ""
+  baud: 921600
+  gcs_endpoints:
+    - 127.0.0.1:14550
+
+uwb:
+  enabled: false
+  device: /dev/ttyACM0
+
+zenoh:
+  role: {role}
+  connect: []
+  listen_address: 0.0.0.0
+  listen_port: 7447
+  multicast_scouting: true
+"""
+
+
+def now_stamp():
+    """Now as a docker-style UTC stamp, so dashboard lines sort with container lines."""
+    t = time.time()
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{int(t % 1 * 1e9):09d}Z"
 
 
 def gb(kib):
@@ -232,7 +308,12 @@ def summarize(h, d, ms):
         c["uptime"] = "--"
     ssid, _, sig = d.get("wifi", "").rpartition(":")
     c["wifi"] = f"{ssid}, {sig} %" if ssid else "--"
-    c["tag"] = d.get("pin") or d.get("tag") or ""
+    c["release"] = d.get("release", "")
+    c["tag"] = c["release"] or d.get("pin") or d.get("tag") or ""
+    c["hardware"] = hardware(d.get("model", ""))
+    c["ready"] = d.get("ready") == "1" and d.get("docker", "none") != "none"
+    u = d.get("update", "").split()          # castor-update's status: running|ok|failed <release> <time> <phase>
+    c["update"] = f"{u[0]} ({u[3] if len(u) > 3 else 'deploy'} of {u[1]})" if len(u) >= 2 else ""
     rid = d.get("robot", "").split()
     c["robot"] = f"id {rid[0]}, /{rid[1]}" if len(rid) == 2 else ""
     c["fc"] = {"true": "on", "false": "off"}.get(d.get("fc", ""), "")
@@ -244,11 +325,11 @@ def summarize(h, d, ms):
     c["rev"] = ", ".join(r for r, _ in revs.most_common())
     up = sum(x["state"] == "running" for x in cs)
     if d.get("docker") == "none":
-        c["stack"], c["stackState"] = "No Docker", "off"
+        c["stack"], c["stackState"] = "No Docker, not set up", "off"
     elif not cs:
-        c["stack"], c["stackState"] = "No CASTOR stack", "off"
+        c["stack"], c["stackState"] = "No CASTOR stack" + ("" if c["ready"] else ", not set up"), "off"
     else:
-        c["stack"] = f"{up} of {len(cs)} running"
+        c["stack"] = f"{up} of {len(cs)} running" + ("" if c["ready"] else ", old install")
         c["stackState"] = "good" if up == len(cs) else "warn" if up else "bad"
     g = d.get("gate", "").split()
     try:
@@ -259,7 +340,10 @@ def summarize(h, d, ms):
     except (KeyError, IndexError, ValueError):
         c["gate"], c["gateState"] = ("--", "off")
     dep = d.get("deploy", "").split()
-    c["deploy"] = (dep[0][:16].replace("T", " ") + "  " + " ".join(x for x in dep[2:4])) if dep else "--"
+    if dep and dep[2:3] and dep[2].startswith("release="):
+        c["deploy"] = dep[0][:16].replace("T", " ") + "  release " + dep[2][8:]
+    else:
+        c["deploy"] = (dep[0][:16].replace("T", " ") + "  " + " ".join(x for x in dep[2:4])) if dep else "--"
     if c["stackState"] == "bad" or c["tempState"] == "bad":
         c["state"] = "bad"
     elif c["stackState"] == "warn" or c["diskState"] in ("warn", "bad") or c["tempState"] == "warn" or c["throttled"]:
@@ -342,6 +426,9 @@ class Fleet:
         self.new_logs, self.last = [], {}          # last docker timestamp seen per (host, container)
         self.followers, self.sigs = {}, {}
         self.notes = {}                             # name -> (text, state, time) after an access attempt
+        self.rels, self.changed_rels = [], True     # releases for the window
+        self.deploy_note, self.changed_deploy = ("", ""), False
+        self.busy = threading.Lock()                # one deploy at a time
         self.changed, self.stop = True, threading.Event()
         os.makedirs(LOGS, exist_ok=True)
         self.pub = ensure_key()
@@ -412,6 +499,161 @@ class Fleet:
             self.set_note(name, ssh_error(err)[1], "bad")
         self.probe(h)
 
+    def host(self, name):
+        return next((x for x in self.hosts if x["name"] == name), None)
+
+    # ---- set up a Pi (sudo, once) and deploy releases; output goes into the host's log
+    def setup(self, name, password, replace=False):
+        """Copy setup, robot.yaml and castor-stack.service to the Pi and run setup with sudo.
+        The password goes to sudo on stdin and is not kept."""
+        h, c = self.host(name), self.cards.get(name, {})
+        if not h:
+            return
+        hw = h.get("hardware") or c.get("hardware", "")
+        if c.get("ms") is None:
+            return self.set_note(name, "Set up needs the Pi online", "bad")
+        if not hw:
+            return self.set_note(name, "Not a Pi 4 or 5: give it \"hardware\" in fleet.json", "bad")
+        self.set_note(name, "Setting up...", "warn")
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for fname, data, mode in (("robot.yaml", robot_yaml(h, hw).encode(), 0o644),
+                                      ("castor-stack.service", open(os.path.join(release.PI, "castor-stack.service"), "rb").read(), 0o644),
+                                      ("setup", open(os.path.join(release.PI, "setup"), "rb").read(), 0o755)):
+                ti = tarfile.TarInfo(fname)
+                ti.size, ti.mode, ti.mtime = len(data), mode, int(time.time())
+                tar.addfile(ti, io.BytesIO(data))
+        self.say(name, "setup", f"Set up {h['title']} ({hw}){', replacing robot.yaml' if replace else ''}")
+        r = subprocess.run(ssh_cmd(h, 'd=$(mktemp -d) && tar -xzf - -C "$d" && echo "$d"'), input=buf.getvalue(),
+                           capture_output=True, timeout=30)
+        d = r.stdout.decode().strip()
+        if r.returncode != 0 or not d.startswith("/"):
+            self.say(name, "setup", "Could not copy the setup files: " + ssh_error(r.stderr.decode())[1], "ERROR")
+            return self.set_note(name, "Set up failed: see the log", "bad")
+        run = (f"sudo -S -p '' bash {d}/setup --user {shlex.quote(h['user'])} --dir {d}"
+               f"{' --replace-robot' if replace else ''} 2>&1; rc=$?; rm -rf {d}; echo setup-exit=$rc")
+        p = subprocess.Popen(ssh_cmd(h, run), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, errors="replace")
+        try:
+            p.stdin.write(password + "\n")
+            p.stdin.close()
+        except OSError:
+            pass
+        rc, wrong = None, False
+        for line in p.stdout:
+            if line.startswith("setup-exit="):
+                rc = int(line.split("=", 1)[1] or 1)
+                continue
+            wrong = wrong or "incorrect password" in line or "Sorry, try again" in line
+            self.say(name, "setup", line)
+        p.wait()
+        # The docker group applies to new logins only: close the shared connection.
+        subprocess.run(["ssh", "-o", f"ControlPath={control_dir()}/%C", "-O", "exit", f"{h['user']}@{h['host']}"],
+                       capture_output=True, timeout=10)
+        if rc == 0:
+            self.set_note(name, "Set up done", "good")
+        else:
+            self.set_note(name, "Wrong password" if wrong else "Set up failed: see the log", "bad")
+        self.probe(h)
+
+    def set_deploy(self, text, state):
+        with self.lock:
+            self.deploy_note, self.changed_deploy = (text, state), True
+
+    def releases(self, online=True):
+        """Releases made here plus (online) the complete builds on the registry."""
+        rows, err = {r["id"]: r for r in release.local()}, ""
+        if online:
+            try:
+                for r in release.available():
+                    rows.setdefault(r["id"], r)
+            except (OSError, ValueError, KeyError) as e:
+                err = f"Could not list releases online ({e.__class__.__name__}); showing the ones made here"
+        lst = [{"id": r["id"], "rev": r["rev"], "title": r.get("title", ""), "date": r.get("date", ""),
+                "made": os.path.exists(release.bundle_path(r["id"]))}
+               for r in sorted(rows.values(), key=lambda r: r.get("date", ""), reverse=True)]
+        with self.lock:
+            self.rels, self.changed_rels = lst, True
+        if err:
+            self.set_deploy(err, "warn")
+
+    def run_update(self, h, rid, path, pull_only):
+        """Copy the release to the Pi (if not there) and run its castor-update there, detached
+        (setsid), so a Wi-Fi drop does not stop it; its output is followed until it ends."""
+        phase = "pull" if pull_only else "deploy"
+        # The release is copied every time (a few KB): its scripts may be newer than the Pi's copy.
+        remote = (f"d=/var/lib/castor/releases/{rid}; t=$(mktemp -d /var/lib/castor/releases/.new-XXXXXX) "
+                  f"&& tar -xzmf - -C $t && rm -rf $d && mv -T $t/{rid} $d && rmdir $t || exit 3; "
+                  f"log=/var/log/castor/update-$(date +%Y%m%d-%H%M%S)-{phase}.log; : > $log; "
+                  f"nohup setsid $d/castor-update {'--pull ' if pull_only else ''}{rid} >> $log 2>&1 < /dev/null & pid=$!; "
+                  f"tail -n +1 -f --pid=$pid $log; wait $pid; echo castor-update-exit=$?")
+        rc = None
+        with open(path, "rb") as f:
+            p = subprocess.Popen(ssh_cmd(h, remote), stdin=f, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 text=True, errors="replace")
+            for line in p.stdout:
+                if line.startswith("castor-update-exit="):
+                    rc = int(line.split("=", 1)[1] or 1)
+                    continue
+                self.say(h["name"], "deploy", line)
+            p.wait()
+        if rc is None:
+            self.say(h["name"], "deploy", "Could not copy the release to the Pi" if p.returncode == 3 else
+                     "Connection lost: castor-update goes on on the Pi; the card shows how it ended", "ERROR")
+        return rc == 0
+
+    def deploy(self, names, rid):
+        """All or nothing at the start: every chosen Pi must be online, set up and (if its stack
+        runs) allow updates; every Pi pulls first, and only if all pulls succeed do they restart."""
+        hosts = [h for h in self.hosts if h["name"] in names]
+        if not hosts or self.busy.locked():
+            return
+        with self.busy:
+            path = release.bundle_path(rid)
+            if not os.path.exists(path):
+                r = next((x for x in self.rels if x["id"] == rid), None)
+                if not r:
+                    return self.set_deploy(f"Unknown release {rid}", "bad")
+                self.set_deploy(f"Making release {rid}...", "warn")
+                try:
+                    release.make(r["rev"], r.get("title", ""), r.get("date", ""))
+                except (OSError, ValueError, KeyError) as e:
+                    return self.set_deploy(f"Could not make release {rid}: {e}", "bad")
+                self.releases(online=False)
+            try:
+                release.repack(rid)             # this dashboard's current Pi scripts
+            except (OSError, KeyError, tarfile.TarError) as e:
+                return self.set_deploy(f"Release {rid} is unreadable: {e}", "bad")
+            bad = []
+            for h in hosts:
+                c = self.cards.get(h["name"], {})
+                if h.get("role") == "payload":
+                    bad.append(f"{h['title']} has no stack of its own yet (the drone stack would run the policy there)")
+                elif c.get("ms") is None:
+                    bad.append(f"{h['title']} is offline")
+                elif not c.get("ready"):
+                    bad.append(f"{h['title']} is not set up")
+                elif any(x["state"] == "running" for x in c.get("containers", [])) and c.get("gateState") != "good":
+                    bad.append(f"{h['title']}'s update gate does not allow it")
+            if bad:
+                return self.set_deploy("Not deployed: " + "; ".join(bad), "bad")
+            who = ", ".join(h["title"] for h in hosts)
+            for phase, pull in (("Pulling", True), ("Restarting", False)):
+                self.set_deploy(f"{phase} release {rid} on {who}...", "warn")
+                res = {}
+                ts = [threading.Thread(target=lambda h=h: res.__setitem__(h["name"], self.run_update(h, rid, path, pull)))
+                      for h in hosts]
+                for t in ts:
+                    t.start()
+                for t in ts:
+                    t.join()
+                failed = [h["title"] for h in hosts if not res.get(h["name"])]
+                if failed and pull:
+                    return self.set_deploy(f"Pull failed on {', '.join(failed)}: nothing was restarted (see its log)", "bad")
+                if failed:
+                    return self.set_deploy(f"Deploy failed on {', '.join(failed)} (see its log)", "bad")
+            self.set_deploy(f"Release {rid} deployed on {who}", "good")
+
     def poller(self, h, delay):
         self.stop.wait(delay)
         while not self.stop.is_set():
@@ -468,6 +710,10 @@ class Fleet:
             if k <= order_key(self.last.get((host, full), "")):
                 return                  # already seen: a restarted follower overlaps by its --since
             self.last[(host, full)] = stamp
+        self.emit(host, stamp, short, level, text)
+
+    def emit(self, host, stamp, short, level, text):
+        """One log line: to the host's file and to the window."""
         try:
             d = os.path.join(LOGS, host)
             os.makedirs(d, exist_ok=True)
@@ -478,10 +724,23 @@ class Fleet:
         with self.lock:
             self.new_logs.append((host, order_key(stamp), local_clock(stamp), short, level, text))
 
+    def say(self, host, src, text, level=""):
+        """A line from the dashboard's own work on a host (setup, deploy) into its log."""
+        text = ANSI.sub("", text.rstrip("\n"))
+        if not level:
+            lv = LEVEL.search(text[:120])
+            level = lv.group(1).replace("WARNING", "WARN") if lv else ""
+            if re.match(r"(castor-update|setup|sudo|tar|mv):", text) or "incorrect password" in text:
+                level = "ERROR"
+        self.emit(host, now_stamp(), src, level, text)
+
     # ---- process loop
     def run(self):
         for i, h in enumerate(self.hosts):
             threading.Thread(target=self.poller, args=(h, i * 0.7), daemon=True).start()
+        self.releases(online=False)
+        threading.Thread(target=self.releases, daemon=True).start()
+        actions = {"trust": self.trust, "access": self.access, "setup": self.setup, "deploy": self.deploy, "releases": self.releases}
         try:
             while True:
                 if select.select([self.conn], [], [], 0.3)[0]:
@@ -491,17 +750,18 @@ class Fleet:
                         break
                     if cmd[0] == "quit":
                         break
-                    if cmd[0] == "trust":
-                        threading.Thread(target=self.trust, args=cmd[1:], daemon=True).start()
-                    elif cmd[0] == "access":
-                        threading.Thread(target=self.access, args=cmd[1:], daemon=True).start()
+                    if cmd[0] in actions:
+                        threading.Thread(target=actions[cmd[0]], args=cmd[1:], daemon=True).start()
                 with self.lock:
                     logs, self.new_logs = self.new_logs, []
                     cards = [dict(self.cards[h["name"]]) for h in self.hosts] if self.changed else None
-                    self.changed = False
-                if cards is not None or logs:
+                    rels = list(self.rels) if self.changed_rels else None
+                    dep = self.deploy_note if self.changed_deploy else None
+                    self.changed = self.changed_rels = self.changed_deploy = False
+                if cards is not None or logs or rels is not None or dep is not None:
                     try:
-                        self.conn.send({"hosts": cards, "logs": logs, "dir": DIR, "key": self.key_info})
+                        self.conn.send({"hosts": cards, "logs": logs, "dir": DIR, "key": self.key_info,
+                                        "releases": rels, "deploy": dep})
                     except (OSError, BrokenPipeError):
                         break
         finally:

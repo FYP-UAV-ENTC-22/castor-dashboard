@@ -1,0 +1,202 @@
+#!/bin/bash
+# Deploy a CASTOR release on this Pi: pull its images by digest and restart only the
+# containers whose image changed. The dashboard copies each release to
+# /var/lib/castor/releases/<id>/ (this script comes with it) and runs it there; you can
+# run it by hand too (castor-update is linked to the current release's copy).
+#
+#   castor-update [--check | --pull] [--force] [RELEASE]
+#
+#   RELEASE    a release id under /var/lib/castor/releases (default: the current one)
+#   --check    show what would change; pulls nothing, restarts nothing
+#   --pull     pull the release's images and check the gate, restart nothing (the
+#              dashboard pulls on every Pi first and restarts only if all succeeded)
+#   --force    skip the update gate (recovering a broken stack over SSH)
+#
+# Refuses while the vehicle may be flying. The system container writes
+# /run/castor/update_gate every second; only a fresh "allow" (IDLE and disarmed,
+# or a bench Pi with fc.enabled: false) lets an update through. If no CASTOR
+# component is running at all there is nothing to disrupt, so no gate is needed.
+#
+# Images come from CASTOR_REGISTRY in /etc/castor/stack.env (GHCR, or the ground
+# station's copy); the release names each one by digest, so both give the same bits.
+# /var/lib/castor/current points at the deployed release; castor-stack.service starts
+# it at boot. Progress: /var/lib/castor/update.status ("running|ok|failed <id> <time>").
+set -euo pipefail
+
+BASE=/var/lib/castor
+ENV_FILE=/etc/castor/stack.env
+GATE=/run/castor/update_gate
+LOG=/var/log/castor/deployments.log
+STATUS=$BASE/update.status
+GATE_MAX_AGE_S=10
+KEEP=3                       # releases kept on the Pi (the current one included)
+
+die()  { printf '\033[31mcastor-update: %s\033[0m\n' "$*" >&2; exit 1; }
+say()  { printf '\033[1m==> %s\033[0m\n' "$*"; }
+
+check=0
+pull_only=0
+force=0
+rel=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --check) check=1; shift ;;
+        --pull) pull_only=1; shift ;;
+        --force) force=1; shift ;;
+        -h|--help) sed -n '2,24p' "$0" | sed 's/^# \?//'; exit 0 ;;
+        -*) die "unknown option '$1' (try --help)" ;;
+        *) rel="$1"; shift ;;
+    esac
+done
+
+# shellcheck disable=SC1090
+[ -f "$ENV_FILE" ] && { set -a; source "$ENV_FILE"; set +a; }
+CASTOR_REGISTRY="${CASTOR_REGISTRY:-ghcr.io/fyp-uav-entc-22}"
+export CASTOR_REGISTRY CASTOR_ROBOT_CONFIG
+
+if [ -z "$rel" ]; then
+    [ -e "$BASE/current" ] || die "no release deployed yet; name one: castor-update <id> (see $BASE/releases)"
+    rel=$(basename "$(readlink -f "$BASE/current")")
+fi
+REL=$BASE/releases/$rel
+for f in release.env images.yml docker-compose.yml; do
+    [ -f "$REL/$f" ] || die "release $rel is incomplete or missing: no $REL/$f"
+done
+# shellcheck disable=SC1091
+source "$REL/release.env"
+compose=(docker compose -f "$REL/docker-compose.yml" -f "$REL/images.yml")
+docker info >/dev/null 2>&1 || die "cannot talk to Docker (are you in the docker group, or root?)"
+mapfile -t ALL < <("${compose[@]}" config --services | grep -vx zenoh-config)
+
+phase=$([ "$pull_only" -eq 1 ] && echo pull || echo deploy)
+if [ "$check" -eq 0 ]; then
+    printf 'running %s %s %s\n' "$rel" "$(date +%s)" "$phase" > "$STATUS"
+    trap 'rc=$?; [ $rc -eq 0 ] || printf "failed %s %s %s\n" "$rel" "$(date +%s)" "$phase" > "$STATUS"' EXIT
+fi
+
+running_components() {
+    docker ps --filter label=com.docker.compose.project=castor --filter status=running \
+        --format '{{.Label "com.docker.compose.service"}}' | grep -vxE 'zenoh-bridge|zenoh-config' || true
+}
+
+gate_check() {
+    if [ -z "$(running_components)" ]; then
+        echo "    no CASTOR component is running; nothing to disrupt"
+        return 0
+    fi
+    [ -f "$GATE" ] || die "no update gate at $GATE: the system container is not writing it.
+    If you are certain the drone is on the ground and disarmed, re-run with --force."
+    local verdict ts state age
+    read -r verdict ts state < "$GATE" || true
+    [[ "${ts:-}" =~ ^[0-9]+$ ]] || die "unreadable update gate: $(cat "$GATE")"
+    age=$(( $(date +%s) - ts ))
+    [ "$age" -le "$GATE_MAX_AGE_S" ] || die "update gate is ${age}s old (system container stalled?). Use --force if the drone is on the ground."
+    [ "$verdict" = allow ] || die "update gate says '$verdict' in state ${state:-?}: the vehicle may be armed or mid-mission. Not updating."
+    echo "    update gate: allow (state $state, ${age}s old)"
+}
+
+# The service's image as images.yml names it (repo@digest), from the registry in use.
+# (compose config --images <svc> would list its dependencies' images too.)
+image_of() {
+    local ref
+    ref=$(awk -v s="  $1:" '$0 == s {f = 1; next} f && /^    image:/ {sub(/.*\}\//, "", $2); print $2; exit}' "$REL/images.yml")
+    [ -n "$ref" ] && echo "$CASTOR_REGISTRY/$ref"
+}
+
+if [ "$check" -eq 1 ]; then
+    say "Release $rel (castor-main ${CASTOR_RELEASE_REV:0:12}) against what runs here"
+    for svc in "${ALL[@]}"; do
+        want=$(image_of "$svc"); digest=${want##*@}
+        have=$(docker inspect --format '{{.Image}}' "castor-$svc-1" 2>/dev/null || true)
+        pulled=$(docker image inspect --format '{{.Id}}' "$want" 2>/dev/null || true)
+        if [ -z "$pulled" ]; then status="not pulled yet"
+        elif [ "$have" = "$pulled" ]; then status="up to date"
+        else status="will restart"
+        fi
+        printf '    %-13s %-15s %s\n' "$svc" "$status" "${digest:7:12}"
+    done
+    exit 0
+fi
+
+say "Release $rel: castor-main ${CASTOR_RELEASE_REV:0:12} ${CASTOR_RELEASE_TITLE:-}"
+echo "    images from $CASTOR_REGISTRY"
+
+say "Update gate"
+if [ "$force" -eq 1 ]; then echo "    skipped (--force)"; else gate_check; fi
+
+declare -A before
+for svc in "${ALL[@]}"; do
+    before[$svc]=$(docker inspect --format '{{.Image}}' "castor-$svc-1" 2>/dev/null || true)
+done
+
+say "Pulling"
+# One image at a time, so progress shows image by image (zenoh-config shares system's image).
+mapfile -t IMAGES < <(for s in "${ALL[@]}" zenoh-config; do image_of "$s"; done | sort -u)
+for img in "${IMAGES[@]}"; do
+    r=${img##*/}
+    d=${r#*@sha256:}
+    if docker image inspect "$img" >/dev/null 2>&1; then
+        echo "    ${r%@*} ${d:0:12}: already here"
+        continue
+    fi
+    t0=$(date +%s)
+    docker pull -q "$img" >/dev/null \
+        || die "pull of ${r%@*} failed; nothing was restarted. Check the network and that $CASTOR_REGISTRY has release $rel."
+    echo "    ${r%@*} ${d:0:12}: pulled in $(( $(date +%s) - t0 )) s"
+done
+
+# A pull can take minutes over Wi-Fi; the vehicle may have been armed meanwhile.
+if [ "$force" -eq 0 ]; then
+    say "Update gate (again, before restarting)"
+    gate_check
+fi
+if [ "$pull_only" -eq 1 ]; then
+    printf 'ok %s %s pull\n' "$rel" "$(date +%s)" > "$STATUS"
+    echo "    release $rel pulled; nothing restarted"
+    exit 0
+fi
+
+say "Restarting changed containers"
+"${compose[@]}" up -d --remove-orphans
+
+# The stack now runs this release: boot starts it from here (castor-stack.service).
+ln -sfn "$REL" "$BASE/current.new" && mv -T "$BASE/current.new" "$BASE/current"
+
+mkdir -p "$(dirname "$LOG")"
+ros_restarted=0
+for svc in "${ALL[@]}"; do
+    img=$(image_of "$svc")
+    rev=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$img" 2>/dev/null || echo "?")
+    now_id=$(docker inspect --format '{{.Image}}' "castor-$svc-1" 2>/dev/null || true)
+    changed=$([ "${before[$svc]}" != "$now_id" ] && echo restarted || echo unchanged)
+    [ "$changed" = restarted ] && [ "$svc" != zenoh-bridge ] && ros_restarted=1
+    printf '    %-13s %-10s %s\n' "$svc" "$changed" "${rev:0:12}"
+    printf '%s %s release=%s %s %s %s %s\n' "$(date -Is)" "$(hostname)" "$rel" "$svc" "$changed" "${rev:0:12}" "${img##*@}" >> "$LOG"
+done
+
+# zenoh-plugin-ros2dds 1.10.1 (#722, fix in PR #738): when a restart removes a route, the route's matching
+# listener lives on and re-creates its DDS reader at the next ground-station (re)connect, so from then on
+# every sample of that topic crosses twice. Restarting the bridge drops those listeners; it costs a few
+# seconds of cross-host traffic. Drop this once the bridge image carries the fix.
+if [ "$ros_restarted" -eq 1 ] && [ "${before[zenoh-bridge]:-}" = "$(docker inspect --format '{{.Image}}' castor-zenoh-bridge-1 2>/dev/null)" ]; then
+    "${compose[@]}" restart zenoh-bridge >/dev/null 2>&1 \
+        && echo "    restarted zenoh-bridge to drop stale routes (zenoh-plugin-ros2dds #722)"
+fi
+
+# Remove the images this update replaced, by ID: never a blanket prune.
+for svc in "${ALL[@]}"; do
+    old=${before[$svc]}
+    now=$(docker inspect --format '{{.Image}}' "castor-$svc-1" 2>/dev/null || true)
+    if [ -n "$old" ] && [ "$old" != "$now" ] && [ -z "$(docker ps -aq --filter "ancestor=$old")" ]; then
+        docker image rm "$old" >/dev/null 2>&1 && echo "    removed old $svc image ${old:7:12}" || true
+    fi
+done
+
+# Keep the newest $KEEP releases (by copy time); never the current one.
+cur=$(readlink -f "$BASE/current")
+ls -1dt "$BASE"/releases/*/ 2>/dev/null | tail -n +$((KEEP + 1)) | while read -r d; do
+    [ "$(readlink -f "$d")" = "$cur" ] || rm -rf "$d"
+done
+
+printf 'ok %s %s deploy\n' "$rel" "$(date +%s)" > "$STATUS"
+echo "    release $rel deployed, logged to $LOG"

@@ -1,0 +1,129 @@
+#!/bin/bash
+# One-time setup of a Raspberry Pi (4 or 5, 64-bit OS) for CASTOR releases. The
+# dashboard's "Set up" copies this, robot.yaml and castor-stack.service to the Pi and
+# runs it with sudo; it is safe to run again (each step is skipped if already done).
+#
+#   sudo bash setup --user NAME --dir DIR [--replace-robot]
+#
+#   --user NAME       the login the dashboard uses (joins the docker group)
+#   --dir DIR         where robot.yaml and castor-stack.service were copied
+#   --replace-robot   replace an existing /etc/castor/robot.yaml (a dated backup is kept)
+#
+# What it does:
+#   1. installs Docker Engine + the compose plugin from Docker's apt repo (needs internet once)
+#   2. sets Docker's log driver to local (rotated) if /etc/docker/daemon.json does not exist
+#   3. adds NAME to the docker group, so deploys need no sudo
+#   4. installs /etc/castor/robot.yaml (kept if it exists) and stack.env (kept if it exists)
+#   5. creates /run/castor (tmpfiles), /var/log/castor, /var/lib/castor/{models,releases}
+#   6. installs castor-stack.service (enabled: starts the current release at boot, never
+#      pulls) and links /usr/local/bin/castor-update to the current release's script;
+#      removes the old checkout-based castor-update unit if present
+#
+# It does not pull images, start the stack, or touch the flight controller.
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+USER_NAME=""
+DIR=""
+REPLACE=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --user) USER_NAME="$2"; shift 2 ;;
+        --dir) DIR="$2"; shift 2 ;;
+        --replace-robot) REPLACE=1; shift ;;
+        -h|--help) sed -n '2,22p' "$0" | sed 's/^# \?//'; exit 0 ;;
+        *) echo "setup: unknown option '$1'" >&2; exit 1 ;;
+    esac
+done
+
+die()  { printf 'setup: %s\n' "$*" >&2; exit 1; }
+say()  { printf '==> %s\n' "$*"; }
+
+[ "$(id -u)" -eq 0 ] || die "run with sudo"
+[ -n "$USER_NAME" ] && id "$USER_NAME" >/dev/null 2>&1 || die "--user must name an existing account"
+[ -f "$DIR/robot.yaml" ] && [ -f "$DIR/castor-stack.service" ] || die "--dir must hold robot.yaml and castor-stack.service"
+[ "$(uname -m)" = aarch64 ] || echo "warning: $(uname -m) is not aarch64; CASTOR images for Pis are linux/arm64" >&2
+[ "$(getconf LONG_BIT)" = 64 ] || die "this OS is 32-bit; CASTOR needs a 64-bit OS (Ubuntu 24.04 arm64 or Raspberry Pi OS 64-bit)"
+# shellcheck disable=SC1091
+. /etc/os-release
+
+say "Docker Engine"
+if command -v docker >/dev/null && docker compose version >/dev/null 2>&1; then
+    echo "    already installed: $(docker --version)"
+else
+    case "$ID" in
+        ubuntu|debian) ;;
+        *) die "unsupported OS '$ID'; install Docker Engine by hand (https://docs.docker.com/engine/install/)" ;;
+    esac
+    apt-get update -q
+    apt-get install -y -q ca-certificates curl
+    install -m 0755 -d /etc/apt/keyrings
+    curl -fsSL "https://download.docker.com/linux/$ID/gpg" -o /etc/apt/keyrings/docker.asc
+    chmod a+r /etc/apt/keyrings/docker.asc
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$ID $VERSION_CODENAME stable" \
+        > /etc/apt/sources.list.d/docker.list
+    apt-get update -q
+    apt-get install -y -q docker-ce docker-ce-cli containerd.io docker-compose-plugin
+    systemctl enable --now docker
+    echo "    installed: $(docker --version)"
+fi
+if [ ! -f /etc/docker/daemon.json ]; then
+    # Container logs on an SD card: the local driver, rotated (20 MB x 5 per container).
+    printf '{\n  "log-driver": "local"\n}\n' > /etc/docker/daemon.json
+    systemctl restart docker
+    echo "    /etc/docker/daemon.json: local log driver (rotated)"
+fi
+
+say "docker group"
+if id -nG "$USER_NAME" | tr ' ' '\n' | grep -qx docker; then
+    echo "    $USER_NAME is already in it"
+else
+    usermod -aG docker "$USER_NAME"
+    echo "    added $USER_NAME (applies to new logins)"
+fi
+
+say "/etc/castor"
+mkdir -p /etc/castor
+if [ ! -f /etc/castor/robot.yaml ]; then
+    install -m 0644 "$DIR/robot.yaml" /etc/castor/robot.yaml
+    echo "    robot.yaml installed"
+elif cmp -s "$DIR/robot.yaml" /etc/castor/robot.yaml; then
+    echo "    robot.yaml already as the dashboard has it"
+elif [ "$REPLACE" -eq 1 ]; then
+    cp -p /etc/castor/robot.yaml "/etc/castor/robot.yaml.bak-$(date +%Y%m%d-%H%M%S)"
+    install -m 0644 "$DIR/robot.yaml" /etc/castor/robot.yaml
+    echo "    robot.yaml replaced (old one kept as robot.yaml.bak-*)"
+else
+    echo "    robot.yaml exists and differs from the dashboard's; kept"
+fi
+grep -E '^  (id|namespace|hardware|size|index|role):' /etc/castor/robot.yaml | sed 's/ *#.*//; s/^ */     /'
+awk '/^fc:/ {f = 1} f && /^  enabled:/ {sub(/ *#.*/, ""); print "     fc link: " $2; exit}' /etc/castor/robot.yaml
+if [ ! -f /etc/castor/stack.env ]; then
+    printf '%s\n' "# Read by castor-update and castor-stack.service. Robot identity lives in robot.yaml." \
+        "# CASTOR_REGISTRY: where releases' images come from (GHCR, or the ground station's copy)." \
+        "CASTOR_REGISTRY=ghcr.io/fyp-uav-entc-22" "CASTOR_ROBOT_CONFIG=/etc/castor/robot.yaml" > /etc/castor/stack.env
+    echo "    stack.env created"
+else
+    echo "    stack.env exists, kept"
+fi
+
+say "Directories"
+echo "d /run/castor 0775 root docker -" > /etc/tmpfiles.d/castor.conf
+systemd-tmpfiles --create /etc/tmpfiles.d/castor.conf
+install -d -m 2775 -g docker /var/log/castor /var/lib/castor /var/lib/castor/models /var/lib/castor/releases
+chgrp docker /var/lib/castor /var/log/castor && chmod 2775 /var/lib/castor /var/log/castor
+echo "    /run/castor, /var/log/castor, /var/lib/castor/{models,releases} (group docker)"
+
+say "systemd"
+install -m 0644 "$DIR/castor-stack.service" /etc/systemd/system/castor-stack.service
+if [ -f /etc/systemd/system/castor-update.service ]; then
+    systemctl disable castor-update.service >/dev/null 2>&1 || true
+    rm -rf /etc/systemd/system/castor-update.service /etc/systemd/system/castor-update.service.d
+    echo "    removed the old castor-update.service (deploys now come from the dashboard)"
+fi
+ln -sfn /var/lib/castor/current/castor-update /usr/local/bin/castor-update
+systemctl daemon-reload
+systemctl enable castor-stack.service >/dev/null 2>&1
+echo "    castor-stack enabled (starts the current release at boot, never pulls)"
+[ -d /opt/castor/src ] && echo "    note: /opt/castor/src (the old castor-main checkout) is no longer used"
+say "Done"
