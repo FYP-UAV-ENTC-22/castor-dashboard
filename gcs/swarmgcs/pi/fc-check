@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Read-only check of the flight controller's serial link (the dashboard's "FC check").
+
+Listens on the FC port for MAVLink and reports what it hears: the FC's system id, autopilot,
+armed state, flight mode, message rate and lost messages. The port is opened read-only
+(O_RDONLY), so nothing here can send a byte to the FC; the UART's own transmit counter is read
+before and after to show it. It does not run while the stack owns the port (fc.enabled: true
+in robot.yaml), because a second reader would steal the stack's bytes.
+
+    python3 fc-check [--device DEV] [--baud N] [--seconds S] [--config robot.yaml]
+
+The dashboard pipes this file to python3 on the Pi. Python standard library only. The last line
+is result=<json> for the dashboard; the lines before it are for people.
+"""
+import argparse
+import errno
+import fcntl
+import json
+import os
+import re
+import select
+import struct
+import termios
+import time
+
+TIOCGICOUNT = 0x545D
+BAUDS = (115200, 57600, 921600, 460800, 230400)
+# CRC_EXTRA of the messages whose checksum is verified (MAVLink common.xml); other message ids
+# count when the next frame starts right after them.
+CRC_EXTRA = {0: 50, 1: 124, 30: 39, 31: 246, 32: 185, 33: 104, 74: 20, 105: 93, 147: 154, 253: 83}
+SPEEDS = {57600: termios.B57600, 115200: termios.B115200, 230400: termios.B230400,
+          460800: termios.B460800, 921600: termios.B921600}
+AUTOPILOT = {0: "generic", 3: "ArduPilot", 12: "PX4"}
+STATUS = {0: "uninit", 1: "boot", 2: "calibrating", 3: "standby", 4: "active", 5: "critical",
+          6: "emergency", 7: "poweroff", 8: "termination"}
+PX4_MAIN = {1: "MANUAL", 2: "ALTCTL", 3: "POSCTL", 4: "AUTO", 5: "ACRO", 6: "OFFBOARD",
+            7: "STABILIZED", 8: "RATTITUDE", 9: "SIMPLE", 10: "TERMINATION"}
+PX4_AUTO = {1: "READY", 2: "TAKEOFF", 3: "LOITER", 4: "MISSION", 5: "RTL", 6: "LAND",
+            8: "FOLLOW_TARGET", 9: "PRECLAND", 10: "VTOL_TAKEOFF"}
+
+
+def crc16(data, crc=0xFFFF):
+    """MAVLink's X.25 checksum."""
+    for b in data:
+        t = b ^ (crc & 0xFF)
+        t = (t ^ (t << 4)) & 0xFF
+        crc = ((crc >> 8) ^ (t << 8) ^ (t << 3) ^ (t >> 4)) & 0xFFFF
+    return crc
+
+
+def counters(fd):
+    """The UART's rx/tx byte counters, or None if the driver has none (USB ports)."""
+    try:
+        v = struct.unpack("11i", fcntl.ioctl(fd, TIOCGICOUNT, bytes(80))[:44])
+        return {"rx": v[4], "tx": v[5], "frame": v[6], "overrun": v[7]}
+    except OSError:
+        return None
+
+
+def robot_fc(path):
+    """(enabled, device, robot id) from robot.yaml, read without a YAML library."""
+    enabled, device, rid, section = None, "", None, ""
+    try:
+        for line in open(path):
+            m = re.match(r"^([a-z_]+):", line)
+            if m:
+                section = m.group(1)
+                continue
+            m = re.match(r"^  ([a-z_]+):\s*([^#]*)", line)
+            if not m:
+                continue
+            k, v = m.group(1), m.group(2).strip().strip('"')
+            if section == "fc" and k == "enabled":
+                enabled = v == "true"
+            elif section == "fc" and k == "device":
+                device = v
+            elif section == "robot" and k == "id":
+                rid = int(v) if v.isdigit() else None
+    except OSError:
+        pass
+    return enabled, device, rid
+
+
+def console_on(dev):
+    """True if the kernel console writes to this port (it would type at the FC)."""
+    try:
+        cmd = open("/proc/cmdline").read()
+    except OSError:
+        return False
+    real = os.path.realpath(dev)
+    for c in re.findall(r"console=([^,\s]+)", cmd):
+        if os.path.realpath("/dev/" + c) == real:
+            return True
+    return False
+
+
+class Listener:
+    """Splits the byte stream into MAVLink v1/v2 frames and keeps what the check reports."""
+
+    def __init__(self):
+        self.buf = b""
+        self.frames = self.bad = self.lost = 0
+        self.seq = {}
+        self.hb = None
+        self.volt = None
+        self.ids = set()
+
+    def feed(self, data):
+        self.buf += data
+        b = self.buf
+        i = 0
+        while True:
+            while i < len(b) and b[i] not in (0xFD, 0xFE):
+                i += 1
+            if i + 12 > len(b):
+                break
+            v2 = b[i] == 0xFD
+            n = b[i + 1]
+            head = 10 if v2 else 6
+            end = i + head + n + 2 + (13 if v2 and b[i + 2] & 1 else 0)
+            if end + 1 > len(b):
+                break
+            if v2:
+                seq, sysid, comp = b[i + 4], b[i + 5], b[i + 6]
+                mid = b[i + 7] | b[i + 8] << 8 | b[i + 9] << 16
+            else:
+                seq, sysid, comp, mid = b[i + 2], b[i + 3], b[i + 4], b[i + 5]
+            payload = b[i + head:i + head + n]
+            crc = b[i + head + n] | b[i + head + n + 1] << 8
+            if mid in CRC_EXTRA:
+                ok = crc16(b[i + 1:i + head + n] + bytes([CRC_EXTRA[mid]])) == crc
+                if not ok:
+                    self.bad += 1
+            else:
+                ok = b[end] in (0xFD, 0xFE)
+            if not ok:
+                i += 1
+                continue
+            self.frames += 1
+            self.ids.add(mid)
+            last = self.seq.get((sysid, comp))
+            if last is not None:
+                self.lost += (seq - last - 1) % 256
+            self.seq[(sysid, comp)] = seq
+            if mid == 0:
+                p = payload.ljust(9, b"\0")
+                cm, typ, ap, base, status = struct.unpack_from("<IBBBB", p)
+                self.hb = {"sysid": sysid, "compid": comp, "custom": cm, "type": typ, "autopilot": ap,
+                           "base": base, "status": status}
+            elif mid == 1:
+                mv = struct.unpack_from("<H", payload.ljust(31, b"\0"), 14)[0]
+                self.volt = None if mv in (0, 0xFFFF) else mv / 1000
+            i = end
+        self.buf = b[i:][-4096:]
+
+
+def mode(hb):
+    if hb["autopilot"] != 12:
+        return f"custom mode {hb['custom']}"
+    main, sub = hb["custom"] >> 16 & 0xFF, hb["custom"] >> 24 & 0xFF
+    name = PX4_MAIN.get(main, str(main))
+    return name + ("." + PX4_AUTO.get(sub, str(sub)) if main == 4 and sub else "")
+
+
+def listen(fd, baud, seconds, quiet_after):
+    """Listen at one speed; stop early if nothing arrives, or if bytes come but no MAVLink."""
+    attrs = termios.tcgetattr(fd)
+    attrs[0] = 0                                                  # iflag: raw
+    attrs[1] = 0                                                  # oflag
+    attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL       # cflag: 8N1, no modem lines
+    attrs[3] = 0                                                  # lflag: no echo, not canonical
+    attrs[4] = attrs[5] = SPEEDS[baud]
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    termios.tcflush(fd, termios.TCIFLUSH)
+    lis, got, t0 = Listener(), 0, time.monotonic()
+    while True:
+        el = time.monotonic() - t0
+        if el >= seconds or (got == 0 and el >= quiet_after) or (got > 2000 and lis.frames == 0 and el >= 2):
+            break
+        if select.select([fd], [], [], 0.2)[0]:
+            try:
+                data = os.read(fd, 4096)
+            except BlockingIOError:
+                continue
+            got += len(data)
+            lis.feed(data)
+    return lis, got, time.monotonic() - t0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Read-only check of the FC serial link")
+    ap.add_argument("--config", default=os.environ.get("CASTOR_ROBOT_CONFIG", "/etc/castor/robot.yaml"))
+    ap.add_argument("--device", default="")
+    ap.add_argument("--baud", type=int, default=0)
+    ap.add_argument("--seconds", type=float, default=5)
+    a = ap.parse_args()
+    enabled, device, rid = robot_fc(a.config)
+    dev = a.device or device or "/dev/ttyAMA0"
+    res = {"device": dev, "state": "off", "summary": ""}
+
+    def done(summary, state, **kw):
+        res.update(kw, summary=summary, state=state)
+        print("result=" + json.dumps(res))
+
+    if enabled:
+        print(f"fc.enabled is true in {a.config}: the stack owns {dev}, so the check does not open it.")
+        return done("stack owns the port (fc on)", "off")
+    if not os.path.exists(dev):
+        hint = " On a Pi 5, /dev/ttyAMA0 needs dtoverlay=uart0-pi5 in /boot/firmware/config.txt." if dev == "/dev/ttyAMA0" else ""
+        print(f"{dev} does not exist.{hint}")
+        return done(f"no {dev}", "bad")
+    if console_on(dev):
+        print(f"warning: the kernel console is on {dev} (/proc/cmdline); it may write to the FC.")
+    try:
+        fd = os.open(dev, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError as e:
+        if e.errno in (errno.EACCES, errno.EPERM):
+            print(f"No permission to read {dev}: the user is not in the dialout group (Set up adds it).")
+            return done("no permission (dialout)", "bad")
+        if e.errno == errno.EBUSY:
+            print(f"{dev} is busy: another program holds it.")
+            return done("port busy", "bad")
+        print(f"Cannot open {dev}: {e.strerror}")
+        return done(f"cannot open {dev}", "bad")
+    saved = termios.tcgetattr(fd)
+    c0 = counters(fd)
+    print(f"Listening on {dev} read-only (opened O_RDONLY; nothing is sent).")
+    best, total = None, 0
+    try:
+        for i, baud in enumerate(dict.fromkeys(([a.baud] if a.baud in SPEEDS else []) + list(BAUDS))):
+            lis, got, el = listen(fd, baud, a.seconds, 3.0 if i == 0 else 1.5)
+            total += got
+            if lis.frames:
+                print(f"{baud} baud: {got} bytes in {el:.1f} s, {lis.frames} MAVLink messages"
+                      f" ({lis.frames / el:.0f}/s), {lis.lost} lost, {lis.bad} bad checksums")
+                best = (baud, lis, got, el)
+                break
+            print(f"{baud} baud: {got} bytes in {el:.1f} s, no MAVLink")
+            if got == 0 and i == 0:
+                break                       # an idle line stays idle at every speed
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, saved)
+        c1 = counters(fd)
+        os.close(fd)
+    if c0 and c1:
+        sent = c1["tx"] - c0["tx"]
+        print(f"UART counters: {c1['rx'] - c0['rx']} bytes received, {sent} sent"
+              f"{'' if sent == 0 else '  (not by this check: it cannot write)'}, "
+              f"{c1['frame'] - c0['frame']} framing errors")
+        res["sent"] = sent
+    else:
+        print("UART counters: not available on this port (USB); the port was still opened read-only.")
+    if not best:
+        if total == 0:
+            print("The line is silent: the FC is off, not wired to this port, or its port sends nothing.")
+            return done("silent (FC off or not wired?)", "off")
+        print("Bytes arrive but no MAVLink: another protocol on this port (uXRCE-DDS?) or another speed.")
+        return done("bytes but no MAVLink", "warn")
+    baud, lis, got, el = best
+    hb = lis.hb
+    if not hb:
+        return done(f"MAVLink at {baud}, no heartbeat yet", "warn", baud=baud, rate=round(lis.frames / el))
+    armed = bool(hb["base"] & 128)
+    ap_name = AUTOPILOT.get(hb["autopilot"], f"autopilot {hb['autopilot']}")
+    print(f"Heartbeat: {ap_name}, system id {hb['sysid']}, component {hb['compid']}, "
+          f"{'ARMED' if armed else 'disarmed'}, mode {mode(hb)}, status {STATUS.get(hb['status'], hb['status'])}"
+          + (f", battery {lis.volt:.2f} V" if lis.volt else ""))
+    if rid is not None and hb["sysid"] != rid:
+        print(f"note: the FC's MAV_SYS_ID is {hb['sysid']}, robot.yaml's id is {rid} (they should match; "
+              "change MAV_SYS_ID in QGC, not from here).")
+    summary = f"{ap_name} sys {hb['sysid']}, {'ARMED' if armed else 'disarmed'}, {mode(hb)}"
+    state = "bad" if armed else "warn" if rid is not None and hb["sysid"] != rid else "good"
+    done(summary, state, baud=baud, sysid=hb["sysid"], armed=armed, mode=mode(hb), rate=round(lis.frames / el),
+         lost=lis.lost, volt=lis.volt)
+
+
+if __name__ == "__main__":
+    main()

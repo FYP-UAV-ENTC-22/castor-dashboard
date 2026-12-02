@@ -15,7 +15,7 @@ Rectangle {
         ["Up", c.h.uptime, ""],
         ["Stack", c.h.stack, c.h.stackState],
         ["Images", c.h.tag ? c.h.tag + (c.h.rev ? "  " + c.h.rev : "") : c.h.rev, ""],
-        ["Robot", c.h.robot ? c.h.robot + (c.h.fc ? ", FC link " + c.h.fc : "") : "", ""],
+        ["Robot", c.h.robot ? c.h.robot + (c.h.fc ? ", FC " + c.h.fc : "") : "", ""],
         ["Update gate", c.h.gate, c.h.gateState],
         // castor-update's own status while it runs or after it failed; else the deployment log
         ["Last deploy", c.h.update && c.h.update.indexOf("ok") !== 0 ? c.h.update : c.h.deploy,
@@ -45,6 +45,21 @@ Rectangle {
                 color: c.h.note ? T.state(c.h.noteState) : parent.add ? T.primary : T.text; font.underline: parent.add
                 MouseArea { anchors.fill: parent; enabled: parent.parent.add; cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                     onClicked: gcs.fleetAccess(c.h.name, "") } } }
+        Item { visible: c.up && !!c.h.team; width: parent.width; height: 18
+            Label_ { text: "Team keys"; color: T.dim; font.pixelSize: 13; height: 18 }
+            Label_ { anchors.right: parent.right; width: parent.width - 92; height: 18; horizontalAlignment: Text.AlignRight; font.pixelSize: 13
+                text: c.h.team || ""; color: c.h.teamState && c.h.teamState !== "good" ? T.state(c.h.teamState) : T.text } }
+        // listens on the FC's serial port for a few seconds; the port is opened read-only (pi/fc-check)
+        Item { visible: c.up && !!c.h.robot; width: parent.width; height: 18
+            readonly property bool busy: c.h.fcCheck === "listening..."
+            Label_ { text: "FC check"; color: T.dim; font.pixelSize: 13; height: 18 }
+            Label_ { id: fcgo; anchors.right: parent.right; height: 18; font.pixelSize: 13; visible: !parent.busy
+                text: c.h.fcCheck ? "again" : "listen"; color: T.primary; font.underline: true
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: gcs.fleetFcCheck(c.h.name) } }
+            Label_ { anchors.right: fcgo.visible ? fcgo.left : parent.right; anchors.rightMargin: fcgo.visible ? 8 : 0; height: 18
+                width: parent.width - 92 - (fcgo.visible ? fcgo.implicitWidth + 8 : 0); horizontalAlignment: Text.AlignRight; font.pixelSize: 13
+                text: c.h.fcCheck || "read-only"
+                color: !c.h.fcCheck ? T.faint : c.h.fcCheckState && c.h.fcCheckState !== "good" ? T.state(c.h.fcCheckState) : T.text } }
         // a Pi that answers but is not set up for releases (new, or the old checkout install)
         Column { id: su; visible: c.up && !c.h.ready; width: parent.width; spacing: 6
             Rectangle { width: parent.width; height: 1; color: T.line }
