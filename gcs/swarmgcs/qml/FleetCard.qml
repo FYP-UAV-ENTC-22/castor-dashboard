@@ -33,7 +33,9 @@ Rectangle {
             Row { anchors.right: parent.right; spacing: 6; height: 20
                 Rectangle { width: 9; height: 9; radius: 5; anchors.verticalCenter: parent.verticalCenter; color: T.state(c.h.state) }
                 Label_ { text: c.h.status || ""; color: T.dim; font.pixelSize: T.small; height: 20; width: Math.min(implicitWidth, c.width - 120) } } }
-        Label_ { width: parent.width; text: (c.h.user || "") + "@" + (c.h.host || "") + (c.h.ip ? "   " + c.h.ip : ""); color: T.dim; font.pixelSize: T.small }
+        Item { width: parent.width; height: 15
+            Label_ { width: parent.width - (tl.visible ? tl.width + 8 : 0); height: 15; text: (c.h.user || "") + "@" + (c.h.host || "") + (c.h.ip ? "   " + c.h.ip : ""); color: T.dim; font.pixelSize: T.small }
+            Link { id: tl; visible: c.up; anchors.right: parent.right; height: 15; text: "terminal"; onClicked: gcs.termOpen(c.h.name) } }
         Rectangle { width: parent.width; height: 1; color: T.line }
         Repeater { model: c.rows.length
             Item { id: r; required property int index; readonly property var m: c.rows[index] || ["", "", ""]; width: parent.width; height: c.row

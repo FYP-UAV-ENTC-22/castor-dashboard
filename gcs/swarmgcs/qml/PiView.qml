@@ -51,6 +51,7 @@ Item {
                 text: p.old ? "These images are from before versions: deploy a release once, then single components can be switched."
                     : "Switch downloads that version if the Pi does not have it and restarts this one container. The version it ran before stays on the Pi. A version marked “other messages” was built with different ROS messages than the rest and would not understand them." }
             RowLayout { Layout.fillWidth: true; Layout.topMargin: 10; spacing: 8
+                Btn { text: "Terminal"; onClicked: gcs.termOpen(p.h.name) }
                 Btn { text: "Edit"; onClicked: p.edit() }
                 ConfirmBtn { label: "Remove from the list"; ask: "Remove " + (p.h.title || "") + "?"; onConfirmed: { gcs.fleetRemove(p.h.name); p.gone() } }
                 Label_ { Layout.fillWidth: true; color: T.faint; font.pixelSize: T.small; text: "Removing it here changes nothing on the Pi" } } } }

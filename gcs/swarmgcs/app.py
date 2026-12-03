@@ -12,14 +12,16 @@ import time
 from PySide6.QtCore import (Property, QAbstractListModel, QByteArray, QModelIndex, QObject, QSocketNotifier,
                             QSortFilterProxyModel, Qt, QTimer, QUrl, Signal, Slot)
 from PySide6.QtGui import QFont, QGuiApplication, QIcon
-from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterType
 from PySide6.QtQuickControls2 import QQuickStyle
 
-from . import config, rtcm
+from . import config, fleet, net, rtcm, term
 from .fleet import RING, check_host, fleet_main
 from .link import link_main, radio_ports
 from .px4 import FIX
 from .voice import Announcer, Speaker
+
+qmlRegisterType(term.View, "Castor", 1, 0, "TerminalView")
 
 now = time.monotonic
 GOOD, WARN, BAD, OFF, NORM = "good", "warn", "bad", "off", "norm"
@@ -145,6 +147,7 @@ class Drone(QObject):
 
 class Bridge(QObject):
     topChanged, rtcmChanged, cfgChanged, portsChanged, muteChanged = Signal(), Signal(), Signal(), Signal(), Signal()
+    termShown = Signal(int)
     fleetChanged, fleetSelChanged, fleetDeployChanged, fleetTeamChanged, wifiChanged = Signal(), Signal(), Signal(), Signal(), Signal()
     spoken = ""
 
@@ -154,7 +157,7 @@ class Bridge(QObject):
         # fleet: host cards and logs from the fleet process (fleet.py), if it runs
         self.fconn, self._fleet, self._fsel, self.fdir, self.fkey = fconn, [], "", "", ""
         self._rels, self._dep = [], ["", ""]        # releases and the deploy status line
-        self._wifi, self.fconf = {"ssid": "", "signal": "--", "state": "off", "ip": ""}, ""
+        self._wifi, self.fconf = dict(net.NONE, chosen="", all=[]), ""
         self._team = {"keys": [], "note": ["", ""], "own": False}     # team keys and their status line
         self.flogs = collections.defaultdict(list)      # host -> [(time key, clock, src, level, text)], sorted
         self.flog = FleetLog()
@@ -165,6 +168,9 @@ class Bridge(QObject):
         self.msgs = Messages()
         self.proxy = Filter()
         self.proxy.setSourceModel(self.msgs)
+        fleet.VIA = self.cfg["interface"]
+        self._terms = term.Terminals(self, self.cfg["term_size"])
+        self._terms.save = lambda n: self.keep("term_size", n)
         self.ref = None
         self.inhibit = None
         self._drones = [Drone(i, self) for i in range(1, 5)]
@@ -325,6 +331,39 @@ class Bridge(QObject):
     def fleetDeploy(self, names, rid):
         self.fsend("deploy", [str(n) for n in names], rid)
 
+    @Slot(str)
+    def fleetDownload(self, rid):
+        """Download a release's images to this laptop; deploying it then needs no internet."""
+        self.fsend("download", rid)
+
+    @Slot(str)
+    def fleetForget(self, rid):
+        """Delete a release's images from this laptop."""
+        self.fsend("forget", rid)
+
+    @Slot(str)
+    def setInterface(self, dev):
+        """Reach the Pis through this network interface ("": as the kernel routes), also next time."""
+        fleet.VIA = dev                     # new terminals; the fleet process has its own
+        self.keep("interface", dev)
+        self.fsend("interface", dev)
+
+    def keep(self, key, value):
+        """Save one setting the window changed outside the Setup page."""
+        self.cfg[key] = value
+        try:
+            config.save(self.cfg)
+        except OSError as e:
+            self.msgs.add([(time.time(), "GCS", 4, f"Could not save the settings: {e.strerror}")])
+
+    @Slot(str)
+    def termOpen(self, name):
+        """Open an SSH terminal on a Pi and show it."""
+        h = next((h for h in self._fleet if h["name"] == name), None)
+        if h:
+            self._terms.open({k: h.get(k, "") for k in ("name", "host", "user", "title", "color")})
+            self.termShown.emit(len(self._terms.rows) - 1)
+
     @Slot()
     def fleetRefresh(self):
         self.fsend("releases")
@@ -449,7 +488,7 @@ class Bridge(QObject):
         if s is None:
             self._top = {"base": {"text": "Link process stopped" if self.msgs.rows else "Starting", "state": BAD if self.msgs.rows else OFF, "on": False},
                          "radio": {"text": "--", "state": OFF, "on": False}, "rtcm": {"text": "--", "state": OFF},
-                         "anyOn": False, "session": "", "n": 0,
+                         "anyOn": False, "session": "", "n": 0, "qgc": "", "params": "",
                          "status": {"text": "Link process stopped" if self.msgs.rows else "Starting", "state": BAD if self.msgs.rows else OFF}}
             for dr in self._drones:
                 dr.set(self.fmt(dr.i, None, {}, None))
@@ -495,7 +534,7 @@ class Bridge(QObject):
                 self.ann.event("rtcm_run")
         over = t["wire"] > c["wire_limit"] * .9
         self.alert("wire", over, "GCS", "Correction rate is close to the radio limit", 4)
-        host = f"{c['base_host']}:{c['base_port']}"
+        host, q = f"{c['base_host']}:{c['base_port']}", s.get("qgc") or {"t": 0}
         self._top = {
             "base": {"text": host if b["state"] == "connected" else "Off" if b["state"] == "off" else
                      f"{b['state'].capitalize()}: {b['detail']}" if b["state"] != "connecting" else "Connecting",
@@ -512,7 +551,9 @@ class Bridge(QObject):
                      "latmax": f"{t['latmax']:.0f} ms" if t["latmax"] is not None else "--",
                      "crc": str(t["crc"]), "dropped": str(t["dropped"]), "unsent": str(t["unsent"]),
                      "pos": "%.7f, %.7f   %.2f m" % t["pos"] if t["pos"] else "--", "txage": agetxt(age(t["last_tx"]))},
-            "anyOn": b["state"] != "off" or r["state"] != "off", "session": s["session"]}
+            "anyOn": b["state"] != "off" or r["state"] != "off", "session": s["session"],
+            "qgc": "Not connected" if not q["t"] or age(q["t"]) > 5 else f"Connected, {q['sent']} sent to the drones, {q['refused']} refused" if c["qgc"] else "Connected, only looks",
+            "params": ",  ".join(f"{c['names'][i - 1]} {'all ' + str(n) if ok else f'{n} of {of}'}" for i, (n, of, ok) in sorted(q.get("params", {}).items()))}
         self.awake(self._top["anyOn"])
         n = sum(1 for d in s["drones"].values() if d["t"] and age(d["t"]) < c["link_lost"])
         act = lambda k: [c["names"][i - 1] for i in range(1, 5) if self.alerts.get((i, k))]
@@ -633,6 +674,8 @@ class Bridge(QObject):
                 return "Radio limit must be 200 to 5000 B/s"
             if c["link_warn"] >= c["link_lost"]:
                 return "Link warning must be shorter than link lost"
+            if not 0 <= c["qgc"] <= 2:
+                return "Not a setting for QGroundControl"
             if not 0 <= c["voice_level"] <= 3 or not 0 <= c["voice_volume"] <= 100:
                 return "Voice volume must be 0 to 100"
             if c["batt_crit"] > c["batt_warn"]:
@@ -687,6 +730,7 @@ class Bridge(QObject):
     conf = Property("QVariantMap", lambda s: s.cfg, notify=cfgChanged)
     ports = Property("QVariantList", lambda s: s._ports, notify=portsChanged)
     drones = Property("QVariantList", lambda s: s._drones, constant=True)
+    terms = Property(QObject, lambda s: s._terms, constant=True)
     fleet = Property("QVariantList", lambda s: s._fleet, notify=fleetChanged)
     fleetSel = Property(str, lambda s: s._fsel, notify=fleetSelChanged)
     fleetHost = Property("QVariantMap", fleetSelHost, notify=fleetChanged)
@@ -718,7 +762,7 @@ def main():
     proc.start()
     child.close()
     fconn, fchild = ctx.Pipe()      # the fleet process: SSH status and logs of every Pi
-    fproc = ctx.Process(target=fleet_main, args=(fchild,), name="swarmgcs-fleet", daemon=True)
+    fproc = ctx.Process(target=fleet_main, args=(fchild, config.load()["interface"]), name="swarmgcs-fleet", daemon=True)
     fproc.start()
     fchild.close()
     QQuickStyle.setStyle("Basic")
@@ -747,6 +791,7 @@ def main():
     rc = app.exec()
     del engine
     bridge.speaker.stop()
+    bridge._terms.closeAll()
     bridge.awake(False)
     bridge.nt.setEnabled(False)
     bridge.send("quit")

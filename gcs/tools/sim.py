@@ -2,6 +2,8 @@
 import json, os, pty, random, select, socket, struct, threading, time, tty, math
 from swarmgcs.px4 import mav
 from swarmgcs import rtcm
+from swarmgcs.params import HASH, NOT_HASHED, crc
+from swarmgcs.qgc import pack
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -37,11 +39,19 @@ class Base:
             time.sleep(self.period)
 
 
+def hashed(p):
+    """What PX4 states as the hash of its parameters."""
+    c = 0
+    for n in sorted(p):
+        if not NOT_HASHED.fullmatch(n): c = crc(struct.pack("<i" if p[n][0] == 6 else "<f", p[n][1]), crc(n.encode(), c))
+    return c
+
+
 class Radio:
     """pty whose far end plays the base radio and three drones (MAVLink 2 telemetry)."""
     def __init__(self, drones=(1, 2, 3), loss=0.0):
         self.m, sl = pty.openpty(); tty.setraw(sl); tty.setraw(self.m); self.path = os.ttyname(sl); self.sl = sl
-        self.rx = []; self.hb = 0; self.raw = 0; self.stop = False; self.loss = loss; self.mute = set(); self.batt = {}
+        self.rx = []; self.other = []; self.hb = 0; self.raw = 0; self.stop = False; self.loss = loss; self.mute = set(); self.batt = {}
         self.fix = {1: 6, 2: 5, 3: 6, 4: 3}
         threading.Thread(target=self.read, daemon=True).start()
         for d in drones: threading.Thread(target=self.drone, args=(d,), daemon=True).start()
@@ -59,6 +69,24 @@ class Radio:
                     self.hb += 1
                     mv = mav.MAVLink(None, 51, 68)
                     self.put(mav.MAVLink_radio_status_message(198, 190, 92, 35, 40, 0, 0).pack(mv, force_mavlink1=True))
+                elif x.get_type() != "BAD_DATA": self.other.append(x); self.answer(x)
+
+    params = {}             # drone -> {name: (type, value)}, as PX4 answers for them
+
+    def answer(self, x):
+        i, ty = getattr(x, "target_system", 0), x.get_type()
+        p = self.params.get(i)
+        if not p or random.random() < self.loss or ty not in ("PARAM_REQUEST_READ", "PARAM_SET"): return
+        names = sorted(p); n = x.param_id if ty == "PARAM_SET" or x.param_index < 0 else names[x.param_index] if x.param_index < len(names) else None
+        if n == HASH: self.value(i, n, (5, hashed(p)), 65535)
+        elif n in p:
+            if ty == "PARAM_SET": p[n] = (p[n][0], struct.unpack("<i" if p[n][0] == 6 else "<f", bytes(x.get_msgbuf())[6:10])[0])
+            self.value(i, n, p[n], names.index(n))
+
+    def value(self, i, n, v, index):
+        raw = struct.pack({5: "<I", 6: "<i", 9: "<f"}[v[0]], v[1]); q = len(self.params[i])
+        if random.random() >= self.loss and i not in self.mute:
+            self.put(pack(mav.MAVLink_param_value_message, struct.pack("<4sHH16sB", raw, q, index, n.encode(), v[0]), 0, i, 1))
 
     def put(self, b):
         try: os.write(self.m, b)

@@ -18,6 +18,11 @@ from test_fleet import V_OUT
 OFFERED = {"planning": [{"version": "1.1.0", "digest": "sha256:x", "interfaces": "m1"}, {"version": "2.0.0", "digest": "sha256:y", "interfaces": "m2"}]}
 
 
+NETS = [{"dev": "wlx00c0caab", "kind": "USB Wi-Fi", "ssid": "castor-wifi", "signal": "79 %", "state": "norm", "ip": "10.0.0.2"},
+        {"dev": "wlo1", "kind": "Wi-Fi", "ssid": "home", "signal": "55 %", "state": "norm", "ip": "192.168.1.7"},
+        {"dev": "enp4s0", "kind": "Wired", "ssid": "", "signal": "--", "state": "off", "ip": ""}]
+
+
 def card(h, out=V_OUT, **k):
     h = fleet.normalize(h)
     c = dict(h, **fleet.summarize(h, fleet.parse_probe(out + "temp=51250\nthrottled=0\ndisk=41800000 60200000\nwifi=x:71\nip=10.0.0.5\nuptime=9000\nfc=false\nkey=1\n"), 40), **k)
@@ -32,16 +37,17 @@ def snapshot(**k):
                  off, state="bad", status="Host key changed", fingerprint="SHA256:Zm9v", keyChanged=True))]
     logs = [("drone1", f"{i:04}", "10:00:01", "system", "WARN" if i % 9 == 0 else "INFO", f"line {i} " + "of a log that is long enough to be cut off at the right edge " * 4) for i in range(60)]
     return dict({"hosts": hosts, "logs": logs, "dir": "/home/x/.castor/fleet", "conf": "/home/x/castor-dashboard/fleet", "key": "castor-dashboard@laptop  SHA256:abc",
-                 "releases": [{"id": "a" * 12, "text": "2 Dec 14:10   vehicle 1.0.0  localization 1.0.1  planning 1.1.0  system 1.0.3"}],
+                 "releases": [{"id": "a" * 12, "here": False, "size": "", "text": "2 Dec 14:10   vehicle 1.0.0  localization 1.0.1  planning 1.1.0  system 1.0.3"},
+                              {"id": "b" * 12, "here": True, "size": "578 MB", "text": "1 Dec 09:12   vehicle 1.0.0  localization 1.0.0  planning 1.0.0  system 1.0.0"}],
                  "deploy": None, "team": {"keys": [], "note": ["", ""], "own": False},
-                 "wifi": {"ssid": "castor-wifi", "signal": "79 %", "state": "norm", "ip": "10.0.0.2"}}, **k)
+                 "wifi": dict(NETS[0], chosen="", all=NETS)}, **k)
 
 
 def test_fleet_page(tmp_path, monkeypatch):
     monkeypatch.setattr(A.config, "load", lambda: dict(A.config.DEFAULTS, voice_level=0, log_dir=str(tmp_path)))
     warnings = []
     qInstallMessageHandler(lambda t, c, m: warnings.append(m))
-    QQuickStyle.setStyle("Basic")
+    QQuickStyle.name() == "Basic" or QQuickStyle.setStyle("Basic")
     app = QGuiApplication.instance() or QGuiApplication([])
     conn, link = mp.Pipe()
     fconn, fl = mp.Pipe()
@@ -108,6 +114,46 @@ def test_fleet_page(tmp_path, monkeypatch):
         assert clip.text() == "drone1@drone1.local   10.0.0.5" and shown("3 of 5 Pis connected")
         click(find("Copy"))
         assert clip.text().count("\n") == 59 and "line 59 of a log" in clip.text()
+        # the network interface that reaches the Pis
+        saved = []
+        monkeypatch.setattr(A.config, "save", lambda c: saved.append(c["interface"]))
+        click(find("castor-wifi  79 %"), 5)
+        shot("interfaces")
+        assert shown("Reach the Pis through") and shown("wlo1, Wi-Fi, 192.168.1.7") and shown("enp4s0, Wired")
+        click(find("home"), 5)
+        assert sent() == [("interface", "wlo1")] and saved == ["wlo1"] and not shown("Reach the Pis through")
+        fl.send(snapshot(logs=[], wifi=dict(A.net.NONE, dev="wlan9", chosen="wlan9", state="bad", all=NETS)))
+        spin()
+        click(find("wlan9 not connected"), 5)
+        assert shown("Not plugged in") and sent() == []
+        shot("interface_gone")
+        click(find("Automatic"), 5)
+        assert sent() == [("interface", "")]
+        fl.send(snapshot(logs=[]))
+        spin()
+        # a release: to this laptop, then to the Pis
+        assert shown("Download to this laptop") and not shown("On this laptop, 578 MB")
+        click(find("Download to this laptop"))
+        assert sent() == [("download", "a" * 12)]
+        fl.send(snapshot(logs=[], deploy=("Downloading x to this laptop: 12 of 578 MB...", "warn")))
+        spin()
+        shot("downloading")
+        click(find("Download to this laptop"))
+        assert sent() == []                                                           # one at a time
+        fl.send(snapshot(logs=[], deploy=("", "")))
+        spin()
+        rels = next(i for i in items() if i.property("displayText") == "2 Dec 14:10   vehicle 1.0.0  localization 1.0.1  planning 1.1.0  system 1.0.3")
+        rels.setProperty("currentIndex", 1)
+        spin()
+        shot("release")
+        assert shown("On this laptop, 578 MB") and not shown("Download to this laptop")
+        click(find("Delete"))
+        assert sent() == []
+        click(find("Delete the copy?"))
+        assert sent() == [("forget", "b" * 12)]
+        click(next(i for i in items() if i.property("text") == "Payload" and i.property("on") is not None))
+        click(find("Deploy"))
+        assert sent() == [("deploy", ["payload"], "b" * 12)]
         # buttons on a card do their own thing only
         click(find("Connect", 0) if find("Connect", 0).y() > 100 else find("Connect", 1))
         click(find("Trust the new key"))

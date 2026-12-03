@@ -7,9 +7,9 @@ from swarmgcs.link import link_main
 
 
 class H:
-    def __init__(self, tmp, **kw):
-        self.base, self.radio = Base(), Radio(**kw)
-        self.cfg = dict(config.DEFAULTS, base_host="127.0.0.1", base_port=self.base.port, radio_port=self.radio.path, log_dir=str(tmp), mirror=False)
+    def __init__(self, tmp, loss=0.0, **kw):
+        self.base, self.radio = Base(), Radio(loss=loss)
+        self.cfg = dict(config.DEFAULTS, base_host="127.0.0.1", base_port=self.base.port, radio_port=self.radio.path, log_dir=str(tmp), **dict({"mirror": False}, **kw))
         self.c, ch = mp.get_context("spawn").Pipe()
         self.p = mp.get_context("spawn").Process(target=link_main, args=(self.cfg, ch), daemon=True); self.p.start(); ch.close()
         self.c.send(("connect", self.cfg, ["base", "radio"])); self.msgs = []; self.s = None
@@ -118,6 +118,23 @@ def test_heading_without_position():
     L = Link(dict(config.DEFAULTS, mirror=False), C()); tx, rx = mav.MAVLink(None, 2, 1), mav.MAVLink(None)
     for m, want in ((mav.MAVLink_vfr_hud_message(0, 0, 271, 0, 0, 0), 271), (mav.MAVLink_attitude_message(0, 0, 0, -1.5707963, 0, 0, 0), 270)):
         L._on_msg(rx.parse_buffer(m.pack(tx))[0], 0); assert abs(L.drones[2]["hdg"] - want) < .1 and L.drones[2]["t_hdg"] and not L.drones[2]["t_pos"]
+
+
+def test_messages_pymavlink_does_not_know_are_not_lost():
+    """PX4 sends newer ones (its list of flight modes). They are passed on, and count as received."""
+    import socket, struct
+    from swarmgcs.link import Link
+    from swarmgcs.px4 import mav
+    class C:
+        def send(s, x): pass
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("127.0.0.1", 0)); u.settimeout(1)
+    L = Link(dict(config.DEFAULTS, mirror_port=u.getsockname()[1]), C()); tx, rx = mav.MAVLink(None, 2, 1), mav.MAVLink(None); sent = []
+    for n in range(20):
+        tx.seq = n; b = mav.MAVLink_heartbeat_message(2, 12, 0, 0, 4, 3).pack(tx)
+        if n % 2: b = struct.pack("<BBBBBBB", 0xFD, 5, 0, 0, n, 2, 1) + (435).to_bytes(3, "little") + b"hello" + b"\1\2"
+        sent.append(b)
+        for m in rx.parse_buffer(b): L._on_msg(m, 0)
+    assert L.drones[2]["loss"] == 0 and len(L.drones[2]["hist"]) == 20 and [u.recv(999) for _ in sent] == sent
 
 
 def test_filter_keeps_base_position(h):

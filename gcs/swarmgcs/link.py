@@ -1,6 +1,6 @@
 """Link process. Owns the base TCP stream and the radio serial port; no UI code runs here.
 
-threads: rtcm reader | serial writer | serial reader | logger | publisher (-> UI pipe)
+threads: rtcm reader | serial writer | serial reader | QGroundControl | logger | publisher (-> UI pipe)
 """
 import base64
 import json
@@ -17,7 +17,7 @@ import time
 import serial
 from serial.tools import list_ports
 
-from . import rtcm
+from . import config, params, qgc, rtcm
 from .px4 import mav, Events, mode_name, FIX, LANDED
 
 NDRONES = 4
@@ -89,6 +89,9 @@ class Link:
                    "lat": collections.deque(maxlen=200), "last_tx": 0, "unsent": 0, "pos": None, "noradio": 0}
         self.mirror = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.mirror.setblocking(False)
+        self.ask = collections.deque()                  # messages of QGroundControl that wait for the radio
+        self.qgc = {"t": 0, "sent": 0, "refused": 0}
+        self.params = params.Params(cfg.get("param_dir") or config.PARAMS, range(1, NDRONES + 1))
         self.session = ""
 
     @staticmethod
@@ -216,7 +219,76 @@ class Link:
             if p:
                 r["pos"] = rtcm.ecef_to_lla(*p)
 
-    # ---- radio writer: corrections first, heartbeat in the gap
+    # ---- QGroundControl: what it sends back to the copy of the telemetry
+    def qgc_thread(self):
+        p, said, out, waits = mav.MAVLink(None), {}, collections.deque(), set()
+        p.robust_parsing = True
+
+        def send(b, who):
+            try:
+                self.mirror.sendto(b, who)
+            except OSError:
+                pass
+
+        def copy(m, t):
+            """Answer from the copy of the parameters, or once it is there."""
+            i, ty = m.target_system, m.get_type()
+            with self.params.lock:
+                c = self.params.d.get(i)
+                if ty == "PARAM_SET" or not c:
+                    return
+                if not c.want(t):
+                    if ty == "PARAM_REQUEST_LIST":
+                        waits.add(i)
+                elif ty == "PARAM_REQUEST_LIST" or m.param_index < 0:
+                    out.extend((i, x) for x in [c.answer()] + (c.all() if ty == "PARAM_REQUEST_LIST" else []))
+                else:
+                    out.extend((i, x) for x in c.all()[m.param_index:m.param_index + 1])
+        while not self.quit.is_set():
+            me = ("127.0.0.1", int(self.cfg["mirror_port"]))
+            with self.params.lock:
+                for i in [i for i in waits if self.params.d[i].want(now())]:
+                    waits.discard(i)
+                    out.extend((i, x) for x in [self.params.d[i].answer()] + self.params.d[i].all())
+            try:
+                self.params.save()
+            except OSError as e:
+                self.say("GCS", 4, f"Parameters not saved: {e.strerror}")
+            for _ in range(min(len(out), 40)):          # a few at a time: its socket holds only so much
+                i, x = out.popleft()
+                send(qgc.pack(mav.MAVLink_param_value_message, x, self.seqs.get((i, 1), 0), i, 1, v2=True), me)
+            try:
+                if not select.select([self.mirror], [], [], 0.01 if out else 0.2)[0]:
+                    continue
+                data, who = self.mirror.recvfrom(65536)
+            except OSError:
+                time.sleep(0.05)
+                continue
+            if who != me or not self.cfg["mirror"]:
+                continue
+            t, level = now(), self.cfg["qgc"]
+            self.qgc["t"] = t
+            for m in p.parse_buffer(data) or ():
+                if level >= qgc.ASK and qgc.about_all(m):
+                    copy(m, t)
+                    continue
+                with self.lock:
+                    ok, text = qgc.judge(m, level, self.drones, t)
+                if ok:
+                    with self.cv:
+                        if self.ser is not None and len(self.ask) < 60 and not any(x.get_msgId() == m.get_msgId() and qgc.payload(x) == qgc.payload(m) for x in self.ask):
+                            self.ask.append(m)          # it repeats what is not answered soon, and the radio is slow
+                            self.cv.notify()
+                elif level >= qgc.ASK:
+                    b = qgc.refusal(m, self.seqs.get((getattr(m, "target_system", 0), 1), 0))
+                    if b:
+                        self.qgc["refused"] += 1
+                        send(b, who)
+                if text and t - said.get((m.target_system, text), -99) > 10:
+                    said[m.target_system, text] = t
+                    self.say(f"D{m.target_system}", 5, "QGroundControl: " + text)
+
+    # ---- radio writer: corrections first, heartbeat and QGroundControl in the gap
     def writer_thread(self):
         tokens, t_tok, next_free, last_hb = 0.0, now(), 0.0, 0.0
         while not self.quit.is_set():
@@ -257,25 +329,36 @@ class Link:
                         self.rt["last_tx"] = now()
                 elif pending:
                     time.sleep(0.002)
-                elif self.cfg["heartbeat"]:
+                else:
                     t = now()
                     quiet = t - max(self.last_push, self.rt["last_tx"])
                     # right after a burst, or on its own if there are no corrections
-                    if t - last_hb > 0.9 and (0.02 < quiet < 0.5 or quiet > 1.2):
+                    if self.cfg["heartbeat"] and t - last_hb > 0.9 and (0.02 < quiet < 0.5 or quiet > 1.2):
                         self._write(ser, mav.MAVLink_heartbeat_message(6, 8, 0, 0, 4, 3))
                         last_hb = t
+                    elif tokens >= (cap * 0.75 if t - self.last_push < 5 else 0) + 60:      # while corrections flow, only what the limit leaves over
+                        with self.cv:
+                            m = self.ask.popleft() if self.ask else None
+                        if m:
+                            tokens -= self._write(ser, m, qgc.frame(m, self.mav.seq))
+                            self.qgc["sent"] += 1
+                        elif self.cfg["qgc"] >= qgc.ASK:
+                            q = self.params.next(t, lambda i: t - self.drones[i]["t"] < 10)
+                            if q:
+                                tokens -= self._write(ser, None, qgc.ask(*q, self.mav.seq))
             except (OSError, serial.SerialException):
                 self.ser_dead.set()
                 with self.cv:
                     if self.ser is ser:
                         self.ser = None
 
-    def _write(self, ser, m):
-        b = m.pack(self.mav, force_mavlink1=True)       # our radio firmware frames MAVLink 1 only
+    def _write(self, ser, m, b=b""):
+        mine, b = not b, b or m.pack(self.mav, force_mavlink1=True)     # our radio firmware frames MAVLink 1 only
         self.mav.seq = (self.mav.seq + 1) % 256
         ser.write(b)
         with self.lock:
-            self.rt["wire"].append((now(), len(b)))
+            if mine:                                    # QGroundControl fills what is left over: not the rate to watch
+                self.rt["wire"].append((now(), len(b)))
         self.log("tlog", (time.time(), bytes(b)))
         return len(b)
 
@@ -316,6 +399,7 @@ class Link:
             self.ser_dead.clear()
             with self.cv:
                 self.sq.q.clear()
+                self.ask.clear()
                 self.ser = ser
             with self.lock:
                 self.radio["port"] = port
@@ -383,7 +467,8 @@ class Link:
             self.set_state("radio", "off", "replay finished")
 
     def _on_msg(self, m, wall, log=True):
-        sysid, ty, raw = m.get_srcSystem(), m.get_type(), bytes(m.get_msgbuf())
+        ty, raw = m.get_type(), bytes(m.get_msgbuf())
+        seq, sysid, comp = raw[4:7] if raw[0] == 0xFD else raw[2:5]     # pymavlink leaves them out of messages it does not know
         if log:
             self.log("tlog", (wall, raw))
         if self.cfg["mirror"]:
@@ -403,10 +488,10 @@ class Link:
         say = None
         with self.lock:
             # delivery from MAVLink sequence numbers, 10 s window
-            k = (sysid, m.get_srcComponent())
+            k = (sysid, comp)
             last = self.seqs.get(k)
-            gap = 0 if last is None or t - d["t"] > 5 else (m.get_seq() - last - 1) % 256   # silence is link loss, shown separately
-            self.seqs[k] = m.get_seq()
+            gap = 0 if last is None or t - d["t"] > 5 else (seq - last - 1) % 256       # silence is link loss, shown separately
+            self.seqs[k] = seq
             if gap > 100:
                 gap = 0                           # restart or long outage, not loss
             h = d["hist"]
@@ -417,7 +502,7 @@ class Link:
             d["loss"] = 100.0 * lost / (got + lost)
             d["rate"] = sum(x[3] for x in h) / max(1.0, t - h[0][0])
             d["t"] = t
-            if ty == "HEARTBEAT" and m.get_srcComponent() == 1:
+            if ty == "HEARTBEAT" and comp == 1:
                 d["mode"], d["status"] = mode_name(m.custom_mode), m.system_status
                 armed = bool(m.base_mode & 128)
                 if d["armed"] is not None and armed != d["armed"]:
@@ -446,6 +531,10 @@ class Link:
                          pct=None if m.battery_remaining < 0 else m.battery_remaining, load=m.load / 10, t_bat=t)
             elif ty == "EXTENDED_SYS_STATE":
                 d["landed"] = LANDED.get(m.landed_state, "--")
+            elif ty == "PARAM_VALUE" and comp == 1:
+                with self.params.lock:
+                    if self.params.d[sysid].heard(qgc.payload(m).ljust(25, b"\0"), t) == "loaded":
+                        say = (6, f"All {m.param_count} parameters loaded")
             elif ty == "STATUSTEXT":
                 tx = m.text if isinstance(m.text, str) else bytes(m.text).decode("utf-8", "replace")
                 say = (m.severity, tx.rstrip("\0"))
@@ -516,7 +605,7 @@ class Link:
             lat = sorted(r["lat"])
             msgs, self.out_msgs = self.out_msgs, []
             return {"drones": {i: {k: v for k, v in d.items() if k != "hist"} for i, d in self.drones.items()},
-                    "base": dict(self.base), "radio": dict(self.radio), "session": self.session, "msgs": msgs,
+                    "base": dict(self.base), "radio": dict(self.radio), "session": self.session, "msgs": msgs, "qgc": dict(self.qgc, params=self.params.state()),
                     "rtcm": {"ids": ids, "bps": sum(x[1] for x in r["bytes"]) / 5, "wire": sum(x[1] for x in r["wire"]) / 5,
                              "last": r["last"], "last_tx": r["last_tx"], "crc": r["crc"], "dropped": r["dropped"], "unsent": r["unsent"],
                              "lat": lat[len(lat) // 2] if lat else None, "latmax": lat[-1] if lat else None,
@@ -561,7 +650,7 @@ class Link:
 
     def run(self):
         ts = [threading.Thread(target=f, name=f.__name__, daemon=True) for f in
-              (self.base_thread, self.reader_thread, self.writer_thread, self.logger_thread, self.publisher_thread)]
+              (self.base_thread, self.reader_thread, self.writer_thread, self.qgc_thread, self.logger_thread, self.publisher_thread)]
         for t in ts:
             t.start()
         while not self.quit.is_set():

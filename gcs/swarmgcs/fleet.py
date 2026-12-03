@@ -8,6 +8,9 @@ the Pi up (sudo, once: Docker, robot.yaml, folders, the boot unit), deploying a 
 update gate on the Pi, and deleting a stored image. The FC check only listens: pi/fc-check opens
 the FC's serial port read-only.
 
+Release images are downloaded from GHCR once, to this laptop (store.py), and every Pi copies them
+from here over the same SSH it is watched with: a Pi needs no internet for a deploy.
+
 A Pi that answers is probed every POLL seconds. One that does not (after TRIES tries, if it was
 connected) is left alone until Connect or Refresh is pressed.
 
@@ -32,16 +35,19 @@ import calendar
 import io
 import json
 import os
+import random
 import re
 import select
 import shlex
 import socket
 import subprocess
+import sys
 import tarfile
+import tempfile
 import threading
 import time
 
-from . import release
+from . import net, release, store
 
 STATE = os.environ.get("CASTOR_STATE_DIR") or os.path.expanduser("~/.castor")
 DIR = os.path.join(STATE, "fleet")             # this laptop's own: never in git
@@ -63,7 +69,10 @@ BEGIN, END = "# castor-dashboard team keys: begin", "# castor-dashboard team key
 POLL = 5.0          # s between status probes of a connected host
 TRIES = 3           # failed probes in a row before a connected host counts as gone
 TIMEOUT = 12.0      # s before a probe counts as no answer
+PULLS = 6           # tries to copy a release's images to a Pi over a connection that breaks
+GONE = 300.0        # s a Pi may be away from the network in the middle of that
 RING = 5000         # log lines kept per host in memory
+VIA = ""            # the network interface that reaches the Pis; "": the kernel's routes decide
 
 DEFAULT = [{"name": f"drone{i}", "slot": i, "role": "drone"} for i in (1, 2, 3)] + [{"name": "payload", "slot": 4, "role": "payload"}]
 COMPONENTS = release.COMPONENTS + ("zenoh-bridge",)
@@ -140,18 +149,36 @@ def control_dir():
     return d
 
 
+def control_path():
+    """One shared connection per Pi and interface."""
+    return f"ControlPath={control_dir()}/{VIA}{'-' if VIA else ''}%C"
+
+
+def via_opts():
+    """ssh through the chosen interface only (via.py), if one is chosen."""
+    if not VIA:
+        return []
+    cmd = [sys.executable, "-IS", os.path.join(os.path.dirname(os.path.abspath(__file__)), "via.py"), VIA]
+    return ["-o", f"ProxyCommand={shlex.join(cmd)} %h %p", "-o", "ProxyUseFdpass=yes"]
+
+
 def host_opts(h):
     """The host key checked under the host's name (HostKeyAlias), so a new address on a new
-    network needs nothing."""
-    return ["-o", "ConnectTimeout=6", "-o", f"HostKeyAlias={h['name']}", "-o", "StrictHostKeyChecking=yes",
+    network needs nothing; through the chosen interface."""
+    return via_opts() + ["-o", "ConnectTimeout=6", "-o", f"HostKeyAlias={h['name']}", "-o", "StrictHostKeyChecking=yes",
             "-o", f"UserKnownHostsFile={KNOWN} ~/.ssh/known_hosts", "-o", "LogLevel=ERROR"]
 
 
-def ssh_cmd(h, remote):
+def ssh_cmd(h, remote, forward=None):
     """ssh with keys only (the fleet key, then the agent's) and one shared connection per host
-    (ControlMaster)."""
-    o = ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
-         "-o", "ControlMaster=auto", "-o", f"ControlPath={control_dir()}/%C", "-o", "ControlPersist=60"] + host_opts(h)
+    (ControlMaster). forward: (port on the Pi, port here) opens this laptop's port to the Pi's
+    own 127.0.0.1 for as long as the command runs, over a connection of its own."""
+    if forward:     # patient: the images this connection carries may hold its keepalives up
+        o = ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=4", "-o", "ControlPath=none",
+             "-o", "ExitOnForwardFailure=yes", "-R", f"127.0.0.1:{forward[0]}:127.0.0.1:{forward[1]}"] + host_opts(h)
+    else:
+        o = ["ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
+             "-o", "ControlMaster=auto", "-o", control_path(), "-o", "ControlPersist=60"] + host_opts(h)
     if os.path.exists(KEY):
         o += ["-i", KEY]
     return o + [f"{h['user']}@{h['host']}", remote]
@@ -277,6 +304,8 @@ def ssh_error(err):
         return "bad", "Login refused (no key accepted)"
     if "Could not resolve" in e:
         return "off", "Not found on the network"
+    if "proxy dialer" in e:             # via.py failed; what it said is lost when ssh shares the connection
+        return "off", "No answer" if net.address(VIA) else f"{VIA} is not connected"
     if "timed out" in e or "No route" in e or "refused" in e or "unreachable" in e:
         return "off", "No answer"
     return "off", (e.strip().splitlines() or ["No answer"])[-1][:80]
@@ -305,6 +334,7 @@ echo "ready=$([ -w /var/lib/castor/releases ] && grep -qs /var/lib/castor/curren
 sed -n '/^# castor-dashboard team keys: begin$/,/^# castor-dashboard team keys: end$/p' ~/.ssh/authorized_keys 2>/dev/null | grep -v '^#' | sed 's/^/tk=/'
 echo "meta=$(tr -d '\n' < /var/lib/castor/current/release.json 2>/dev/null)"
 docker ps -a --no-trunc --filter label=com.docker.compose.project=castor --format '{{.Names}}|{{.State}}|{{.Status}}|{{.Image}}|{{.Label "org.opencontainers.image.revision"}}|{{.CreatedAt}}|{{.Label "org.opencontainers.image.version"}}|{{.Label "org.castor.interfaces"}}' 2>/dev/null | sed 's/^/c=/'
+docker ps -aq --filter label=com.docker.compose.project=castor 2>/dev/null | xargs -r docker inspect --format 'ci={{.Name}}|{{.Config.Image}}' 2>/dev/null
 docker image ls --no-trunc --format '{{.ID}} {{.Repository}}' 2>/dev/null | awk '$2 ~ /\/castor-/ {print $1}' | sort -u | xargs -r docker image inspect --format 'i={{.Id}}|{{range .RepoDigests}}{{.}} {{end}}|{{.Size}}|{{index .Config.Labels "org.opencontainers.image.version"}}|{{index .Config.Labels "org.opencontainers.image.revision"}}|{{index .Config.Labels "org.castor.interfaces"}}' 2>/dev/null
 """
 
@@ -312,7 +342,7 @@ docker image ls --no-trunc --format '{{.ID}} {{.Repository}}' 2>/dev/null | awk 
 def parse_probe(out):
     """PROBE's output -> dict; containers as a list of dicts (the one-shot zenoh-config dropped),
     stored images as {component: [...]}, the deployed release's metadata as "release"."""
-    d, cs, tk, imgs = {}, [], [], {}
+    d, cs, tk, imgs, names = {}, [], [], {}, {}
     for line in out.splitlines():
         k, _, v = line.partition("=")
         if k == "tk":
@@ -325,6 +355,9 @@ def parse_probe(out):
                 continue
             cs.append({"name": p[0], "short": short, "state": p[1], "status": p[2], "image": p[3],
                        "rev": p[4][:12], "created": p[5], "version": release.number(p[6]), "interfaces": p[7]})
+        elif k == "ci":                     # docker ps shows an id where the image is known by a tag
+            n, _, image = v.strip().lstrip("/").partition("|")
+            names[n] = image
         elif k == "i":
             p = (v.replace("<no value>", "").split("|") + [""] * 6)[:6]       # docker's word for a missing label
             m = re.search(r"/castor-([a-z]+)@(sha256:[0-9a-f]{64})", p[1])
@@ -341,6 +374,7 @@ def parse_probe(out):
     except ValueError:
         d["meta"] = {}
     for c in cs:                            # the zenoh bridge has no version label: the release knows it
+        c["image"] = names.get(c["name"]) or c["image"]
         repo, _, digest = c["image"].rpartition("/")[2].partition("@")
         known = (d["meta"].get("images") or {}).get(repo) or {}
         if not c["version"] and digest and known.get("digest") == digest:
@@ -524,38 +558,13 @@ def parts(card, offered):
             i = rows[v]
             if i["digest"] == digest or v == c["version"]:
                 continue
-            ok = others == {i["interfaces"]} and bool(i["interfaces"])
-            choices.append({"value": v, "ok": ok, "text": v + (", on the Pi" if i["digest"] in here else "") + ("" if ok else ", other messages")})
+            ok = bool(i.get("interfaces")) and others == {i["interfaces"]}
+            choices.append({"value": v, "ok": ok, "text": v + (", on the Pi" if i["digest"] in here else ", on this laptop" if i.get("laptop") else "")
+                                                        + ("" if ok else ", other messages")})
         out.append({"name": comp, "state": c["state"], "status": c["status"], "version": c["version"], "switchable": comp in release.COMPONENTS,
                     "choices": choices, "stored": [{"id": i["id"], "version": i["version"] or "no version", "size": f"{i['size'] / 1e6:.0f} MB"}
                                                    for i in stored if i["digest"] != digest]})
     return out
-
-
-def laptop_wifi():
-    """This laptop's Wi-Fi: {ssid, signal (%), state, text}; text is "No Wi-Fi" without one."""
-    run = lambda *a: subprocess.run(["iw", "dev", *a], capture_output=True, text=True, timeout=5).stdout
-    try:
-        for dev in re.findall(r"Interface (\S+)", run()):
-            o = run(dev, "link")
-            ssid, dbm = re.search(r"SSID: (.*)", o), re.search(r"signal: (-?\d+) dBm", o)
-            if ssid:
-                pct = max(0, min(100, 2 * (int(dbm.group(1)) + 100))) if dbm else None
-                return {"ssid": ssid.group(1).strip(), "signal": "--" if pct is None else f"{pct} %", "dev": dev,
-                        "state": "norm" if pct is None or pct >= 40 else "warn"}
-    except (OSError, subprocess.SubprocessError):
-        return {"ssid": "", "signal": "--", "dev": "", "state": "off"}
-    return {"ssid": "", "signal": "--", "dev": "", "state": "off"}
-
-
-def my_address():
-    """The address this laptop uses on its network (nothing is sent)."""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as k:
-            k.connect(("192.0.2.1", 9))
-            return k.getsockname()[0]
-    except OSError:
-        return ""
 
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -631,7 +640,7 @@ class Fleet:
         self.hosts = hosts if hosts is not None else inventory()
         self.cards = {h["name"]: dict(h, state="off", status="Connecting", containers=[]) for h in self.hosts}
         self.wake = {h["name"]: threading.Event() for h in self.hosts}      # set: probe now (Connect, Refresh)
-        self.wifi, self.changed_wifi = {"ssid": "", "signal": "--", "dev": "", "state": "off", "ip": ""}, True
+        self.wifi, self.changed_wifi = dict(net.NONE, chosen=VIA, all=[]), True
         self.new_logs, self.last = [], {}          # last docker timestamp seen per (host, container)
         self.followers, self.sigs = {}, {}
         self.notes = {}                             # name -> (text, state, time) after an access attempt
@@ -639,7 +648,8 @@ class Fleet:
         self.found = []                             # the ones the registry offered last
         self.offered = {}                           # component -> its versions on the registry, newest first
         self.deploy_note, self.changed_deploy = ("", ""), False
-        self.busy = threading.Lock()                # one deploy at a time
+        self.busy = threading.Lock()                # one deploy or download at a time
+        self.store, self.server = store.Store(), None       # the images on this laptop, and the registry the Pis see
         self.fcs = {}                               # name -> (FC check summary, state)
         self.team = read_team()                     # None while there is no fleet/team_keys
         self.team_note, self.changed_team, self.fps = ("", ""), True, {}
@@ -674,7 +684,7 @@ class Fleet:
             state, text = ssh_error(err)
             card = dict(h, state=state, status=text, containers=[], checked=time.time(), needsPassword="Permission denied" in err)
             if text.startswith("Host key"):
-                card["fingerprint"], card["keyChanged"] = self.fingerprint(h), state == "bad"
+                card["fingerprint"], card["keyChanged"] = self.print_of(self.host_key(h)), state == "bad"
             d = None
         with self.lock:
             if self.host(h["name"]) is not h:
@@ -824,7 +834,7 @@ class Fleet:
             self.say(name, "setup", line)
         p.wait()
         # The docker group applies to new logins only: close the shared connection.
-        subprocess.run(["ssh", "-o", f"ControlPath={control_dir()}/%C", "-O", "exit", f"{h['user']}@{h['host']}"],
+        subprocess.run(["ssh", "-o", control_path(), "-O", "exit", f"{h['user']}@{h['host']}"],
                        capture_output=True, timeout=10)
         if rc == 0 and reboot:
             self.set_note(name, "Set up done: reboot the Pi for the FC port", "warn")
@@ -973,7 +983,8 @@ class Fleet:
 
     def releases(self, online=True):
         """Releases made here plus (online) the complete builds on the registry, and the versions
-        of every component to switch to."""
+        of every component to switch to: those the registry offers, or without internet those
+        whose image is on this laptop."""
         rows, err, offered = {r["id"]: r for r in release.local()}, "", None
         if online:
             try:
@@ -982,66 +993,189 @@ class Fleet:
                 err = f"Could not list releases online ({e.__class__.__name__}); showing the ones known here"
         for r in self.found:
             rows.setdefault(r["id"], r)
-        lst = [{"id": r["id"], "rev": r["rev"], "title": r.get("title", ""), "date": r.get("date", ""),
-                "text": local_date(r.get("date", "")) + "   " + (release.text(r.get("versions") or {}) or "from before versions")}
-               for r in sorted(rows.values(), key=lambda r: r.get("date", ""), reverse=True)]
+        lst = []
+        for r in sorted(rows.values(), key=lambda r: r.get("date", ""), reverse=True):
+            mine = list((r.get("digests") or {}).values())
+            here = bool(mine) and all(self.store.has(d) for d in mine)
+            lst.append({"id": r["id"], "rev": r["rev"], "title": r.get("title", ""), "date": r.get("date", ""),
+                        "here": here, "size": store.mb(self.store.size(mine)) if here else "",
+                        "text": local_date(r.get("date", "")) + "   " + (release.text(r.get("versions") or {}) or "from before versions")})
+        if offered is None:
+            offered = self.offered if self.found else release.known()
+        offered = {c: [dict(i, laptop=self.store.has(i["digest"])) for i in l] for c, l in offered.items()}
+        if not self.found:
+            offered = {c: [i for i in l if i["laptop"]] for c, l in offered.items()}
         with self.lock:
             self.rels, self.changed_rels = lst, True
-            if offered is not None:
-                self.offered, self.changed = offered, True
+            self.offered, self.changed = offered, True
         if err:
             self.set_deploy(err, "warn")
 
+    # ---- images: from GHCR to this laptop once, from here to every Pi
+    def bring(self, images, what, say):
+        """Download to this laptop what it lacks of images {repository: digest}. True if all is here."""
+        last = [0.0]
+
+        def note(done, total):
+            if time.monotonic() - last[0] > 0.5:
+                last[0] = time.monotonic()
+                say(f"Downloading {what} to this laptop: {done / 1e6:.0f} of {store.mb(total)}...", "warn")
+        missing = {r: d for r, d in images.items() if not self.store.has(d)}
+        if not missing:
+            return True
+        say(f"Downloading {what} to this laptop...", "warn")
+        try:
+            self.store.fetch(release.Registry(), missing, note)
+            return True
+        except store.ERRORS as e:
+            say(f"Could not download {what} to this laptop: {getattr(e, 'reason', None) or e}", "bad")
+            return False
+
+    def release_files(self, rid):
+        """The files of a release, made now if it was not yet. None (and a note) if that fails."""
+        if not os.path.exists(release.bundle_path(rid)):
+            r = next((x for x in self.rels if x["id"] == rid), None)
+            if not r:
+                return self.set_deploy(f"Unknown release {rid}", "bad")
+            self.set_deploy("Making the release...", "warn")
+            try:
+                release.make(r["rev"], r.get("title", ""), r.get("date", ""))
+            except (OSError, ValueError, KeyError) as e:
+                return self.set_deploy(f"Could not make the release: {e}", "bad")
+            self.releases(online=False)
+        try:
+            release.repack(rid)             # this dashboard's current Pi scripts
+            return release.unpack(rid)
+        except (OSError, KeyError, tarfile.TarError) as e:
+            return self.set_deploy(f"The release is unreadable: {e}", "bad")
+
+    def download(self, rid):
+        """Download a release's images to this laptop, so it can be deployed without internet."""
+        if not self.busy.acquire(blocking=False):
+            return
+        try:
+            files = self.release_files(rid)
+            if not files:
+                return
+            meta = json.loads(files["release.json"])
+            what = release.text(release.versions(meta)) or rid
+            if self.bring(meta["digests"], what, self.set_deploy):
+                self.releases(online=False)
+                self.set_deploy(f"On this laptop: {what}", "good")
+        finally:
+            self.busy.release()
+
+    def forget(self, rid):
+        """Delete a release's images from this laptop, except what other releases here share."""
+        if not self.busy.acquire(blocking=False):
+            return
+        try:
+            keep, loose, mine = set(), set(), set()
+            for m in release.bundles():
+                here = {d for d in m["digests"].values() if self.store.has(d)}
+                if m["id"] == rid:
+                    mine = here
+                elif "-" not in m["id"]:
+                    keep |= here if len(here) == len(set(m["digests"].values())) else set()
+                elif m["rev"][:12] != rid:          # switches: those made from this release go with it
+                    loose |= here
+            keep |= loose - mine
+            freed = self.store.prune(keep)
+            self.releases(online=False)
+            self.set_deploy(f"Deleted from this laptop: {store.mb(freed)} freed", "")
+        except OSError as e:
+            self.set_deploy(f"Could not delete it: {e}", "bad")
+        finally:
+            self.busy.release()
+
+    def lacks(self, h, meta, compose):
+        """{repository: digest} of a release that a Pi needs for its role and does not have."""
+        c = self.cards.get(h["name"], {})
+        here = {i["digest"] for l in c.get("images", {}).values() for i in l} | {x["image"].partition("@")[2] for x in c.get("containers", [])}
+        services, role = release.service_images(compose), release.needs(compose, h.get("role"))
+        return {r: meta["digests"][r] for s, r in services.items() if s in role and meta["digests"][r] not in here}
+
     def run_update(self, h, rid, path, pull_only):
-        """Copy the release to the Pi (if not there) and run its castor-update there, detached
-        (setsid), so a Wi-Fi drop does not stop it; its output is followed until it ends."""
+        """Copy the release to the Pi and run its castor-update there. The restart runs detached
+        (setsid), so a Wi-Fi drop does not stop it; a pull lives as long as the connection that
+        brings the images, so one that broke is started again."""
+        if not pull_only:
+            return self.once(h, rid, path, False) is True
+        if not self.server:
+            self.server = store.Server(self.store)
+        for i in range(PULLS):
+            if i:
+                self.say(h["name"], "deploy", "The connection broke: waiting for the Pi, then the pull goes on", "WARN")
+                if not self.back(h):
+                    self.say(h["name"], "deploy", "The Pi did not come back", "ERROR")
+                    return False
+            ok = self.once(h, rid, path, True)
+            if ok is not None:
+                return ok
+        return False
+
+    def back(self, h):
+        """Wait for a Pi that left the network. True once it answers."""
+        end = time.monotonic() + GONE
+        while time.monotonic() < end and not self.stop.is_set():
+            try:
+                if subprocess.run(ssh_cmd(h, "true"), capture_output=True, timeout=TIMEOUT).returncode == 0:
+                    return True
+            except subprocess.TimeoutExpired:
+                pass
+            self.stop.wait(3)
+        return False
+
+    def once(self, h, rid, path, pull_only):
+        """One run of castor-update on a Pi: True, False, or None if the connection broke."""
         phase = "pull" if pull_only else "deploy"
         # The release is copied every time (a few KB): its scripts may be newer than the Pi's copy.
         remote = (f"d=/var/lib/castor/releases/{rid}; t=$(mktemp -d /var/lib/castor/releases/.new-XXXXXX) "
                   f"&& tar -xzmf - -C $t && rm -rf $d && mv -T $t/{rid} $d && rmdir $t || exit 3; "
                   f"log=/var/log/castor/update-$(date +%Y%m%d-%H%M%S)-{phase}.log; : > $log; "
-                  f"nohup setsid $d/castor-update {'--pull ' if pull_only else ''}{rid} >> $log 2>&1 < /dev/null & pid=$!; "
+                  f"nohup setsid $d/castor-update OPTIONS {rid} >> $log 2>&1 < /dev/null & pid=$!; "
                   f"tail -n +1 -f --pid=$pid $log; wait $pid; echo castor-update-exit=$?")
-        rc = None
-        with open(path, "rb") as f:
-            p = subprocess.Popen(ssh_cmd(h, remote), stdin=f, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                 text=True, errors="replace")
-            for line in p.stdout:
-                if line.startswith("castor-update-exit="):
-                    rc = int(line.split("=", 1)[1] or 1)
-                    continue
-                self.say(h["name"], "deploy", line)
-            p.wait()
-        if rc is None:
-            self.say(h["name"], "deploy", "Could not copy the release to the Pi" if p.returncode == 3 else
-                     "Connection lost: castor-update goes on on the Pi; the card shows how it ended", "ERROR")
-        return rc == 0
+        for _ in range(5):
+            port = random.randrange(20000, 32000)       # below what a Pi hands out to its own connections
+            opts = f"--pull --from 127.0.0.1:{port}/{h['name']}" if pull_only else ""
+            rc, taken = None, False
+            with open(path, "rb") as f:
+                p = subprocess.Popen(ssh_cmd(h, remote.replace("OPTIONS", opts), (port, self.server.port) if pull_only else None), stdin=f,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+                for line in p.stdout:
+                    if line.startswith("castor-update-exit="):
+                        rc = int(line.split("=", 1)[1] or 1)
+                    elif "remote port forwarding failed" in line:
+                        taken = True
+                    else:
+                        self.say(h["name"], "deploy", line)
+                p.wait()
+            if not taken:
+                break
+        if taken:
+            self.say(h["name"], "deploy", "The Pi does not let this laptop open a port on it: its sshd needs AllowTcpForwarding (yes is the default)", "ERROR")
+            return False
+        if rc is None and p.returncode == 3:
+            self.say(h["name"], "deploy", "Could not copy the release to the Pi", "ERROR")
+            return False
+        if rc is None and not pull_only:
+            self.say(h["name"], "deploy", "Connection lost: castor-update goes on on the Pi; the card shows how it ended", "ERROR")
+        return None if rc is None else rc == 0
 
     def deploy(self, names, rid):
         """All or nothing at the start: every chosen Pi must be online, set up and (if its stack
-        runs) allow updates; every Pi pulls first, and only if all pulls succeed do they restart."""
+        runs) allow updates; the images are brought to this laptop; every Pi pulls them from here,
+        and only if all pulls succeed do they restart."""
         hosts = [h for h in self.hosts if h["name"] in names]
-        if not hosts or self.busy.locked():
+        if not hosts or not self.busy.acquire(blocking=False):
             return
-        with self.busy:
-            path = release.bundle_path(rid)
-            if not os.path.exists(path):
-                r = next((x for x in self.rels if x["id"] == rid), None)
-                if not r:
-                    return self.set_deploy(f"Unknown release {rid}", "bad")
-                self.set_deploy("Making the release...", "warn")
-                try:
-                    release.make(r["rev"], r.get("title", ""), r.get("date", ""))
-                except (OSError, ValueError, KeyError) as e:
-                    return self.set_deploy(f"Could not make the release: {e}", "bad")
-                self.releases(online=False)
-            try:
-                release.repack(rid)             # this dashboard's current Pi scripts
-                files = release.unpack(rid)
-            except (OSError, KeyError, tarfile.TarError) as e:
-                return self.set_deploy(f"The release is unreadable: {e}", "bad")
-            profiles = re.search(r"^    profiles:", files["docker-compose.yml"], re.M)
-            what = release.text(release.versions(json.loads(files["release.json"]))) or rid
+        try:
+            files = self.release_files(rid)
+            if not files:
+                return
+            path, compose, meta = release.bundle_path(rid), files["docker-compose.yml"], json.loads(files["release.json"])
+            profiles = re.search(r"^    profiles:", compose, re.M)
+            what = release.text(release.versions(meta)) or rid
             bad = []
             for h in hosts:
                 c = self.cards.get(h["name"], {})
@@ -1055,16 +1189,25 @@ class Fleet:
                     bad.append(f"{h['title']}'s update gate does not allow it")
             if bad:
                 return self.set_deploy("Not deployed: " + "; ".join(bad), "bad")
+            if any(self.lacks(h, meta, compose) for h in hosts):        # else it needs nothing from here, nor internet
+                if not self.bring(meta["digests"], what, self.set_deploy):
+                    return
+                self.releases(online=False)
             who = ", ".join(h["title"] for h in hosts)
-            for phase, pull in (("Pulling", True), ("Restarting", False)):
-                self.set_deploy(f"{phase} {what} on {who}...", "warn")
+            for phase, pull in (("Copying", True), ("Restarting", False)):
+                note = f"{phase} {what} to {who}..." if pull else f"{phase} {who} with {what}..."
+                self.set_deploy(note, "warn")
                 res = {}
+                before = dict(self.server.sent) if self.server else {}
                 ts = [threading.Thread(target=lambda h=h: res.__setitem__(h["name"], self.run_update(h, rid, path, pull)))
                       for h in hosts]
                 for t in ts:
                     t.start()
-                for t in ts:
-                    t.join()
+                while any(t.is_alive() for t in ts):
+                    ts[0].join(0.5) if ts[0].is_alive() else time.sleep(0.5)
+                    if pull and self.server:
+                        got = [(h["title"], self.server.sent.get(h["name"], 0) - before.get(h["name"], 0)) for h in hosts]
+                        self.set_deploy("Copying from this laptop: " + ", ".join(f"{t} {store.mb(n)}" for t, n in got) + "...", "warn")
                 failed = [h["title"] for h in hosts if not res.get(h["name"])]
                 if failed and pull:
                     return self.set_deploy(f"Pull failed on {', '.join(failed)}: nothing was restarted (see its log)", "bad")
@@ -1073,6 +1216,8 @@ class Fleet:
             self.set_deploy(f"Deployed on {who}: {what}", "good")
             for h in hosts:
                 self.connect(h["name"])
+        finally:
+            self.busy.release()
 
     # ---- one component on one Pi
     def switch(self, name, comp, version):
@@ -1092,6 +1237,10 @@ class Fleet:
         try:
             image = next(i for i in self.offered.get(comp, []) + c.get("images", {}).get(comp, []) if i.get("version") == version)
             image = {k: image.get(k, "") for k in ("digest", "version", "built_from", "interfaces")}
+            if image["digest"] not in {i["digest"] for i in c.get("images", {}).get(comp, [])}:
+                if not self.bring({f"castor-{comp}": image["digest"]}, f"{comp} {version}", lambda text, state: self.set_note(name, text, state)):
+                    return
+                self.releases(online=False)
             self.set_note(name, f"Switching {comp} to {version}...", "warn")
             self.say(name, "deploy", f"Switch {comp} on {h['title']} from {part['version'] or 'no version'} to {version}")
             r = subprocess.run(ssh_cmd(h, "cd -P /var/lib/castor/current && cat release.json && echo && echo ===compose=== && cat docker-compose.yml"),
@@ -1139,22 +1288,55 @@ class Fleet:
             up = ok or (up and fails < TRIES)
             wake.wait(POLL if up else None)
 
-    def watch_wifi(self):
+    # ---- which of this laptop's network interfaces reaches the Pis
+    def watch_net(self):
         while not self.stop.is_set():
-            w = dict(laptop_wifi(), ip=my_address())
-            if w != self.wifi:
-                with self.lock:
-                    self.wifi, self.changed_wifi = w, True
+            self.look_net()
             self.stop.wait(POLL)
 
+    def look_net(self):
+        rows = net.interfaces()
+        pi = next((c["ip"] for c in list(self.cards.values()) if c.get("ms") is not None and c.get("ip")), "")
+        w = dict(net.used(rows, VIA, pi), chosen=VIA, all=rows)
+        if w != self.wifi:
+            with self.lock:
+                self.wifi, self.changed_wifi = w, True
+
+    def interface(self, dev):
+        """Reach the Pis through this interface from now on ("": as the kernel routes), and look for
+        them there. A copy or restart that runs keeps the connection it has."""
+        global VIA
+        VIA = dev
+        self.look_net()
+        with self.lock:
+            old, self.followers, self.sigs = list(self.followers.values()), {}, {}
+            for n, c in self.cards.items():
+                self.cards[n] = dict(c, state="off", status="Connecting")
+                self.cards[n].pop("ms", None)
+        for f in old:
+            threading.Thread(target=f.stop, daemon=True).start()
+        self.connect("")
+
     @staticmethod
-    def fingerprint(h):
-        try:
-            k = subprocess.run(["ssh-keyscan", "-T", "4", "-t", "ed25519", h["host"]], capture_output=True, text=True, timeout=8).stdout
-            f = subprocess.run(["ssh-keygen", "-lf", "-"], input=k, capture_output=True, text=True, timeout=4).stdout.split()
-            return f[1] if len(f) > 1 else ""
-        except (OSError, subprocess.TimeoutExpired):
-            return ""
+    def host_key(h):
+        """The ed25519 key line a Pi answers with now ("" if it does not), asked of it by ssh itself,
+        so through the chosen interface. Nothing is trusted and nobody is logged in by this."""
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "key")
+            cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "ControlPath=none", "-o", "LogLevel=ERROR", "-o", f"HostKeyAlias={h['name']}",
+                   "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={f}", "-o", "GlobalKnownHostsFile=/dev/null", "-o", "HashKnownHosts=no",
+                   "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "PreferredAuthentications=none"] + via_opts() + [f"{h['user']}@{h['host']}", "true"]
+            try:
+                subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT)
+                with open(f) as k:
+                    return k.read().strip()
+            except (OSError, subprocess.TimeoutExpired):
+                return ""
+
+    @staticmethod
+    def print_of(line):
+        f = subprocess.run(["ssh-keygen", "-lf", "-"], input=line + "\n", capture_output=True, text=True, timeout=4).stdout.split() if line else []
+        return f[1] if len(f) > 1 else ""
 
     def trust(self, name, fp):
         """Trust the host key the card showed (the fingerprint must still match). It replaces the
@@ -1162,11 +1344,10 @@ class Fleet:
         h = self.host(name)
         if not h:
             return
-        k = subprocess.run(["ssh-keyscan", "-T", "4", "-t", "ed25519", h["host"]], capture_output=True, text=True, timeout=8).stdout
-        f = subprocess.run(["ssh-keygen", "-lf", "-"], input=k, capture_output=True, text=True, timeout=4).stdout.split()
-        if not k.strip() or len(f) < 2 or f[1] != fp:
-            return self.set_note(name, "The key changed again: look at it once more", "bad")
-        save_known(name, " ".join(k.strip().splitlines()[-1].split()[1:3]))
+        k = self.host_key(h)
+        if not k or self.print_of(k) != fp:
+            return self.set_note(name, "The key changed again: look at it once more" if k else "The Pi does not answer", "bad")
+        save_known(name, " ".join(k.split()[1:3]))
         self.connect(name)
 
     # ---- logs
@@ -1223,12 +1404,12 @@ class Fleet:
     def run(self):
         for i, h in enumerate(self.hosts):
             self.start(h, i * 0.7)
-        threading.Thread(target=self.watch_wifi, daemon=True).start()
+        threading.Thread(target=self.watch_net, daemon=True).start()
         self.releases(online=False)
         threading.Thread(target=self.releases, daemon=True).start()
-        actions = {"trust": self.trust, "access": self.access, "setup": self.setup, "deploy": self.deploy, "releases": self.releases,
+        actions = {"trust": self.trust, "access": self.access, "setup": self.setup, "deploy": self.deploy, "download": self.download, "forget": self.forget, "releases": self.releases,
                    "connect": self.connect, "save_host": self.save_host, "remove_host": self.remove_host,
-                   "switch": self.switch, "delete_image": self.delete_image, "fc": self.fc_check, "team_add": self.team_add, "team_remove": self.team_remove, "team_write": self.team_write}
+                   "interface": self.interface, "switch": self.switch, "delete_image": self.delete_image, "fc": self.fc_check, "team_add": self.team_add, "team_remove": self.team_remove, "team_write": self.team_write}
         try:
             while True:
                 if select.select([self.conn], [], [], 0.3)[0]:
@@ -1262,7 +1443,11 @@ class Fleet:
             self.stop.set()
             for f in list(self.followers.values()):
                 f.stop()
+            if self.server:
+                self.server.stop()
 
 
-def fleet_main(conn):
+def fleet_main(conn, via=""):
+    global VIA
+    VIA = via
     Fleet(conn).run()

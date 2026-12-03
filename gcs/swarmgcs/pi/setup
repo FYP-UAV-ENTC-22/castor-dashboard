@@ -22,7 +22,9 @@
 #      removes the old checkout-based castor-update unit if present
 #   7. with --uart: the uart0 overlay (a dated backup of config.txt; applies after a reboot)
 #
-# It does not pull images, start the stack, reboot, or talk to the flight controller.
+# Only step 1 needs internet, and only if Docker is missing: images come from the
+# dashboard's laptop. It does not pull images, start the stack, reboot, or talk to the
+# flight controller.
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
@@ -79,6 +81,8 @@ if [ ! -f /etc/docker/daemon.json ]; then
     systemctl restart docker
     echo "    /etc/docker/daemon.json: local log driver (rotated)"
 fi
+docker info --format '{{.DriverStatus}}' | grep -q io.containerd.snapshotter \
+    || echo "warning: this Docker keeps images in its old store, which castor-update cannot use: it needs the containerd image store (https://docs.docker.com/engine/storage/containerd/)" >&2
 
 say "Groups"
 for g in docker dialout; do
@@ -108,7 +112,7 @@ grep -E '^  (id|namespace|hardware|size|index|role):' /etc/castor/robot.yaml | s
 awk '/^fc:/ {f = 1} f && /^  enabled:/ {sub(/ *#.*/, ""); print "     fc link: " $2; exit}' /etc/castor/robot.yaml
 if [ ! -f /etc/castor/stack.env ]; then
     printf '%s\n' "# Read by castor-update and castor-stack.service. Robot identity lives in robot.yaml." \
-        "# CASTOR_REGISTRY: where releases' images come from (GHCR, or the ground station's copy)." \
+        "# CASTOR_REGISTRY: the name images are published and kept under. They come from the dashboard's laptop." \
         "# COMPOSE_PROFILES, if set here, overrides what robot.yaml's role says (see castor-update)." \
         "CASTOR_REGISTRY=ghcr.io/fyp-uav-entc-22" "CASTOR_ROBOT_CONFIG=/etc/castor/robot.yaml" > /etc/castor/stack.env
     echo "    stack.env created"

@@ -6,6 +6,7 @@ import os
 STATE = os.environ.get("CASTOR_STATE_DIR")
 DATA = os.path.join(STATE, "dashboard") if STATE else None
 PATH = os.path.join(DATA, "config.json") if DATA else os.path.expanduser("~/.config/swarmgcs/config.json")
+PARAMS = os.path.join(DATA or os.path.dirname(PATH), "params")         # the drones' parameters, see params.py
 DEFAULTS = {
     "base_host": "192.168.42.1", "base_port": 9028, "mountpoint": "", "username": "", "password": "",
     "radio_port": "auto", "baud": 57600, "heartbeat": True,
@@ -13,7 +14,10 @@ DEFAULTS = {
     "rtcm_drop": [],                    # RTCM ids not sent
     "names": ["Drone 1", "Drone 2", "Drone 3", "Drone 4"],
     "batt_warn": 14.4, "batt_crit": 14.0, "link_warn": 3.0, "link_lost": 8.0, "rtcm_warn": 3.0,
+    "qgc": 0,                           # what QGroundControl may send to the drones (qgc.py)
     "mirror": True, "mirror_port": 14550, "voice_level": 2, "voice_volume": 70, "autoconnect": True,
+    "term_size": 13,                    # height of the text in the terminals, pixels
+    "interface": "",                    # network interface that reaches the Pis; "": as the kernel routes
     "log_dir": os.path.join(DATA, "logs") if DATA else
                os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs"),
 }

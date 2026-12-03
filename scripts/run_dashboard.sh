@@ -7,7 +7,7 @@
 # The list of Pis, the team's public keys and the Pis' public host keys are in the
 # checkout's fleet/ folder, tracked by git and mounted read-write: what you change in the
 # window shows up in `git status`; commit it to share it. What belongs to this laptop
-# alone (its private fleet key, settings, logs, releases) stays in ~/.castor.
+# alone (its private fleet key, settings, logs, releases and their images) stays in ~/.castor.
 #
 # Usage: scripts/run_dashboard.sh [--no-pull] [--foreground] [--dev] [--restart] [--stop]
 #
@@ -22,8 +22,8 @@
 #   CASTOR_DASHBOARD_IMAGE  image to run (default
 #                           ghcr.io/fyp-uav-entc-22/castor-dashboard:$CASTOR_DASHBOARD_TAG)
 #   CASTOR_DASHBOARD_TAG    default main (the latest merged build); sha-<rev> pins one
-#   CASTOR_STATE_DIR        default ~/.castor: settings, logs, releases, voice cache and this
-#                           laptop's fleet key. Mounted at the same path, so a path means
+#   CASTOR_STATE_DIR        default ~/.castor: settings, logs, releases and their images,
+#                           voice cache and this laptop's fleet key. Mounted at the same path, so a path means
 #                           the same thing inside and outside the container.
 #   CASTOR_REPO             a castor-main checkout, mounted read-only at the same path when
 #                           it exists (default: the one around this checkout, else
@@ -126,7 +126,7 @@ ARGS=(
     -e CASTOR_FLEET_DIR="$FLEET"
     -e QT_X11_NO_MITSHM=1
     -e DISPLAY="$DISPLAY" -v /tmp/.X11-unix:/tmp/.X11-unix:rw
-    -v /var/run/docker.sock:/var/run/docker.sock     # the ground-station registry and image pulls
+    -v /var/run/docker.sock:/var/run/docker.sock     # not used yet: release images need no Docker here (store.py)
     --group-add "$(stat -c %g /var/run/docker.sock)"
     # Serial radios come and go: give the whole /dev, but only ttyUSB (188), ttyACM (166) and
     # the GPU (226) are usable.
@@ -165,6 +165,7 @@ docker run -d "${ARGS[@]}" "$IMAGE" >/dev/null
 sleep 3
 if [ "$(state_of)" != running ]; then
     docker logs --tail 30 "$NAME" >&2 || true
+    [ "$DEV" -eq 1 ] && say "A ModuleNotFoundError means $IMAGE is older than gcs/requirements.txt: scripts/build_image.sh, then CASTOR_DASHBOARD_TAG=local $0 --no-pull --dev"
     die "$NAME stopped right after starting (log above)."
 fi
 say "$NAME is running. This laptop's state: $STATE, the fleet: $FLEET"

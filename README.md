@@ -31,7 +31,7 @@ The container runs as you. Two folders are writable, both mounted at the same pa
 | Folder | Holds |
 |---|---|
 | `fleet/` in this checkout, tracked by git | `fleet.json`, `team_keys`, `known_hosts`. A change in the window shows in `git status`: commit it to share it |
-| `~/.castor/` (`CASTOR_STATE_DIR`), this laptop only | `dashboard/` (settings, telemetry logs, voice cache), `releases/`, `fleet/ssh/` (this laptop's private key), `fleet/logs/` |
+| `~/.castor/` (`CASTOR_STATE_DIR`), this laptop only | `dashboard/` (settings, telemetry logs, voice cache, the drones' parameters), `releases/` (lists), `images/` (the images of downloaded releases), `fleet/ssh/` (this laptop's private key), `fleet/logs/` |
 
 This repository is public: never put a password or a private key in `fleet/`.
 
@@ -56,8 +56,15 @@ on a shortened text copies the whole text.
 
 **Connect and Refresh.** A connected Pi is checked every few seconds. A Pi that does not
 answer is not tried again on its own: press Connect on its card, or Refresh (top bar or
-Fleet page) for all of them. The top bar shows this laptop's Wi-Fi and how many Pis are
-connected.
+Fleet page) for all of them. The top bar shows this laptop's network and how many Pis
+are connected.
+
+**Network interface.** Click the network name in the top bar to choose which adapter
+reaches the Pis, for example when the built-in Wi-Fi has the internet and a USB adapter
+is on the Pis' network. "Automatic" leaves it to the laptop's routes. The choice covers
+everything that goes to the Pis (status, logs, deploys, terminals) and is remembered.
+Downloads from GHCR and the RTK base station always follow the laptop's routes. The
+dashboard does not join a Wi-Fi network: do that in the desktop's settings.
 
 **Add, edit, remove a Pi.** Press Add Pi, or click a card and press Edit or Remove from
 the list. Removing changes nothing on the Pi. The list is `fleet/fleet.json`; each entry
@@ -119,19 +126,32 @@ feature, 1.0.1 to 2.0.0 a major release. A published version never changes.
 
 **A release** is one castor-main commit on main: the version of each component at that
 commit and the zenoh bridge, each image by digest, the stack's compose file and the Pi
-scripts. The strip under the cards lists them by date and versions; the dashboard makes
-the release (`~/.castor/releases/castor-release-<rev>.tar.gz`, a few KB) the first time
-you deploy it.
+scripts. The strip under the cards lists them by date and versions. The dashboard makes
+`~/.castor/releases/castor-release-<rev>.tar.gz` the first time you use a release: a
+list of a few KB, with no image in it.
 
-**Deploy** sends the release to the chosen Pis in two steps: every Pi copies it to
-`/var/lib/castor/releases/<rev>/` and pulls its images; only if all of them succeed
-do they restart. Each Pi runs the release's own `castor-update` there, which refuses
+**Images go to this laptop once, and from here to every Pi.** "Download to this laptop"
+gets a release's images (the Pis' arm64 build) from GHCR into `~/.castor/images`; Deploy
+does it by itself if it was not done. Every file is checked against its hash, layers that
+images share are kept once, and a download that breaks goes on where it stopped. After
+that this laptop needs no internet to deploy the release. The Pis never need it: each
+copies the images over the SSH connection of the deploy, from a small read-only registry
+the dashboard runs on this laptop's 127.0.0.1 (nothing listens on the network). "Delete"
+removes a release's images from this laptop, except those another downloaded release
+shares; the Pis keep theirs.
+
+**Deploy** works in two steps: every chosen Pi gets the release in
+`/var/lib/castor/releases/<rev>/` and copies the images it lacks; only if all of them
+succeed do they restart. Keep the dashboard open while they copy: the images come
+through it. If a Pi drops off the Wi-Fi, the copy waits for it and goes on. Each Pi runs the release's own `castor-update` there, which refuses
 unless the update gate (written by the system container) says `allow`, restarts only
 the containers whose image changed, points `/var/lib/castor/current` at the release
-and logs to `/var/log/castor/deployments.log`. It runs detached on the Pi, so a
+and logs to `/var/log/castor/deployments.log`. The restart runs detached on the Pi, so a
 Wi-Fi drop does not stop it. Output shows in the Pi's log view as `setup` and
 `deploy` lines. On a Pi, `castor-update --check` shows what would change and
-`castor-update <rev>` deploys by hand (`--force` skips the gate, for recovery only).
+`castor-update <rev>` deploys by hand a release whose images are there (`--force` skips
+the gate, for recovery only). To let a Pi with internet download images itself, name the
+registry: `castor-update --from ghcr.io/fyp-uav-entc-22 <rev>`.
 
 A drone runs vehicle, localization, planning, system and the zenoh bridge. The payload
 runs only vehicle, system and the bridge, and pulls only those: `castor-update` reads the
@@ -143,9 +163,57 @@ restarts (the zenoh bridge restarts with it). Deploy one full release first. A v
 built with other ROS messages than the rest is marked "other messages" and cannot be
 chosen, because the components would not understand each other: deploy a whole release
 instead. The version that ran before stays on the Pi, so
-switching back needs no download; older ones are removed.
+switching back copies nothing; older ones are removed. Without internet the versions
+offered are those on this laptop or on the Pi.
 
-Native, without Docker:
+## Terminal page
+
+SSH terminals to the Pis inside the window, one at a time with tabs or all side by side.
+Open one here, or from a Pi's card. It logs in with this laptop's fleet key (or your SSH
+agent) and the same host key check as the Fleet page; a Pi that accepts neither asks for
+its password in the terminal. Full-screen programs (`htop`, `nano`, `vim`, `tmux`) work.
+
+| Key | Does |
+|---|---|
+| Ctrl+Shift+C, Ctrl+Shift+V | Copy the marked text, paste. The middle mouse button pastes what is marked |
+| Shift+PageUp, Shift+PageDown, wheel | Scroll back |
+| Ctrl+plus, Ctrl+minus, Ctrl+0 | Text size |
+| Shift+drag | Mark text in a program that uses the mouse itself |
+
+Closing a terminal ends what runs in it; use `tmux` on the Pi for work that must go on.
+Deploys and logs have their own connection and are not affected. When a connection ends,
+Enter connects again. Nothing typed or shown is written to a log.
+
+## QGroundControl for every drone
+
+QGroundControl on the same laptop shows all drones at once through the dashboard's one
+base radio. Start it next to the dashboard: it finds them by itself on UDP port 14550.
+Do not connect it to the radio, the dashboard holds that port.
+
+**What it may send** is chosen in Setup, Program:
+
+| Setting | QGroundControl can |
+|---|---|
+| Nothing (default) | Look: the telemetry is copied to it, nothing goes back |
+| Questions | Also show the parameters, missions, geofences and rally points of every drone |
+| Questions and parameters | Also change parameters, on a drone that is disarmed and in contact |
+
+Everything else is refused, whatever the setting: arming, flight modes, take-off, go to,
+changing missions, calibration, motor tests, restarts, files. QGroundControl shows that the
+command was denied, and the Fly page's messages say what it tried. Every change of a
+parameter is in the messages and in the telemetry log.
+
+**Parameters** are loaded by the dashboard, not by QGroundControl, which would fill the
+radio and stop the telemetry. The dashboard asks every drone for a few at a time, beside
+its telemetry, the first time QGroundControl wants them. That takes minutes; Setup shows how
+far it is. The copy stays in `~/.castor/dashboard/params/`, and after that one question per
+drone tells whether it is still right. If QGroundControl gave up waiting during the first
+load, press Refresh in its parameter tools once the load is done.
+
+RTK corrections and the ground station's heartbeat always go before anything
+QGroundControl asks.
+
+## Without Docker
 
     cd gcs
     ./setup.sh        # once, needs internet

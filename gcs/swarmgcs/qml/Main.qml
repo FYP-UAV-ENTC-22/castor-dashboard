@@ -13,8 +13,13 @@ ApplicationWindow {
             MouseArea { anchors.fill: parent; onClicked: w.page = 0 }
             Label_ { id: stx; x: 18; height: parent.height; text: w.t.status.text; font.pixelSize: T.title; font.weight: Font.DemiBold; width: Math.min(implicitWidth, 420) } }
         Row { anchors { right: parent.right; rightMargin: 10 } height: parent.height; spacing: 2
-            Indicator { icon: "wifi"; title: "This laptop's Wi-Fi"; text: gcs.wifi.ssid ? gcs.wifi.ssid + "  " + gcs.wifi.signal : "No Wi-Fi"; state_: gcs.wifi.state
-                rows: [["Network", gcs.wifi.ssid], ["Signal", gcs.wifi.signal], ["This laptop's address", gcs.wifi.ip]] }
+            Indicator { readonly property var n: gcs.wifi; icon: n.kind === "" || n.kind.indexOf("Wi-Fi") >= 0 ? "wifi" : "wired"; title: "This laptop's network to the Pis"
+                text: n.ssid ? n.ssid + "  " + n.signal : n.ip ? n.kind : n.chosen ? n.chosen + " not connected" : "No network"; state_: n.state
+                rows: [["Interface", n.dev ? n.dev + (n.kind ? ", " + n.kind : ", not there") : ""], ["Network", n.ssid], ["Signal", n.signal], ["This laptop's address", n.ip]]
+                ask: "Reach the Pis through"; chosen: n.chosen; onChose: dev => gcs.setInterface(dev)
+                choices: [{ value: "", text: "Automatic", note: "whichever the laptop's routes lead through" }].concat(
+                    n.all.concat(n.chosen && !n.all.some(x => x.dev === n.chosen) ? [{ dev: n.chosen, kind: "", ssid: "", ip: "" }] : []).map(x => ({ value: x.dev, off: !x.ip,
+                        text: x.ssid || (x.ip ? x.kind : x.kind ? "Not connected" : "Not plugged in"), note: x.dev + (x.kind ? ", " + x.kind : "") + (x.ip ? ", " + x.ip : "") }))) }
             Indicator { readonly property int on: gcs.fleet.filter(x => x.ms !== undefined).length
                 icon: "fleet"; title: "Pis"; text: on + " of " + gcs.fleet.length; state_: gcs.fleet.some(x => x.state === "bad") ? "bad" : on ? "norm" : "off"
                 rows: gcs.fleet.map(x => [x.title, x.status + (x.ms !== undefined && x.stack ? ", " + x.stack : "")]); action: "Open the Fleet page"; onAct: w.page = 3 }
@@ -40,11 +45,12 @@ ApplicationWindow {
             Btn { anchors.verticalCenter: parent.verticalCenter; width: 100; primary: !w.t.anyOn; text: w.t.anyOn ? "Disconnect" : "Connect"; onClicked: gcs.connectAll() } } }
     Rectangle { id: rail; width: 76; height: parent.height; color: T.toolbar
         Column { y: 8; width: parent.width; spacing: 4
-            Repeater { model: [["fly", "Fly"], ["corr", "RTK"], ["setup", "Setup"], ["fleet", "Fleet"]]
+            Repeater { model: [["fly", "Fly"], ["corr", "RTK"], ["setup", "Setup"], ["fleet", "Fleet"], ["term", "Terminal"]]
                 Rectangle { required property var modelData; required property int index; x: 8; width: 60; height: 54; radius: 4; color: w.page === index ? T.button : rm.containsMouse ? T.panel : "transparent"
                     Icon { anchors.horizontalCenter: parent.horizontalCenter; y: 8; width: 24; height: 24; name: modelData[0]; color: w.page === index ? T.text : T.dim }
                     Label_ { anchors.horizontalCenter: parent.horizontalCenter; y: 33; text: modelData[1]; font.pixelSize: T.small; color: w.page === index ? T.text : T.dim }
                     MouseArea { id: rm; anchors.fill: parent; hoverEnabled: true; onClicked: w.page = index } } } } }
     StackLayout { anchors { left: rail.right; right: parent.right; top: parent.top; bottom: parent.bottom } currentIndex: w.page
-        Fly {} Corrections {} Setup {} Fleet {} }
+        Fly {} Corrections {} Setup {} Fleet {} Terminal { id: term } }
+    Connections { target: gcs; function onTermShown(i) { w.page = 4; term.show(i) } }
 }

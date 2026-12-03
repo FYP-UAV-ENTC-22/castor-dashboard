@@ -65,8 +65,14 @@ Item {
             ColumnLayout { spacing: 18; Layout.alignment: Qt.AlignTop
                 Section { title: "Program"
                     SRow { label: "Connect at start"; note: "Reconnects by itself after a drop, until you press Disconnect"; FactToggle { key: "autoconnect" } }
-                    SRow { label: "Copy telemetry to UDP"; note: "For QGroundControl or MAVProxy on this computer. Receive only."; FactToggle { key: "mirror" } }
-                    SRow { label: "UDP port"; Fact { key: "mirror_port"; implicitWidth: 100 } }
                     SRow { label: "Log folder"; note: gcs.top.session || gcs.conf.log_dir; last: true } } 
+                Section { title: "QGroundControl on this computer"
+                    SRow { label: "Copy telemetry to UDP"; note: gcs.conf.mirror ? gcs.top.qgc || "" : "Also for MAVProxy, which only listens"; FactToggle { key: "mirror" } }
+                    SRow { label: "UDP port"; Fact { key: "mirror_port"; implicitWidth: 100 } }
+                    SRow { label: "It may send to the drones"
+                        FactCombo { key: "qgc"; enabled: gcs.conf.mirror === true; model: [{ text: "Nothing", value: 0 }, { text: "Questions", value: 1 }, { text: "Questions and parameters", value: 2 }] } }
+                    SRow { label: "Parameters loaded"; note: gcs.top.params || "None yet. They are loaded when QGroundControl asks."; last: true } }
+                Label_ { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: T.dim; font.pixelSize: T.small
+                    text: "Questions: it can show the parameters and missions of every drone.\nParameters: it can also change them, on a drone that is disarmed.\nArming, flight modes, take-off, mission changes, calibration and restarts are never passed on, and it is told so.\n\nAll drones share the base radio and corrections go first, so the first load of the parameters takes minutes. They are kept on this computer and only checked after that." }
                 Item { Layout.fillHeight: true } } } }
 }

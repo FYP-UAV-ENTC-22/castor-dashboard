@@ -257,6 +257,104 @@ def test_releases_stay_listed(monkeypatch, tmp_path):
     assert [r["id"] for r in f.rels] == ["b" * 12, "a" * 12]
 
 
+def bare(tmp_path, monkeypatch, hosts):
+    for k in ("INVENTORY", "TEAM", "LOGS", "KEY"):
+        monkeypatch.setattr(fleet, k, str(tmp_path / k.lower()))
+    monkeypatch.setattr(fleet.release, "DIR", str(tmp_path / "releases"))
+    f = fleet.Fleet(None, [fleet.normalize(h) for h in hosts])
+    f.store = fleet.store.Store(str(tmp_path / "images"))
+    return f
+
+
+def test_image_names():
+    """A container's image is the configured name: docker ps shows an id for an image pulled through the laptop."""
+    out = "c=castor-planning-1|running|Up 1 hour|sha256:99|aa|x|1.0.0|m1\nci=/castor-planning-1|ghcr.io/x/castor-planning@sha256:11\n"
+    assert fleet.parse_probe(out)["containers"][0]["image"] == "ghcr.io/x/castor-planning@sha256:11"
+
+
+def test_what_a_pi_lacks(tmp_path, monkeypatch):
+    """Images come through this laptop only for a Pi that lacks one it runs; the payload runs no policy."""
+    f = bare(tmp_path, monkeypatch, [{"name": "drone1", "slot": 1}, {"name": "payload", "slot": 4, "role": "payload"}])
+    compose = "name: castor\nservices:\n" + "".join(
+        f"  {c}:\n" + ("    profiles: [drone]\n" if c in ("localization", "planning") else "") + f"    image: x/castor-{c}:main\n" for c in fleet.release.COMPONENTS)
+    meta = {"digests": {f"castor-{c}": D[c] for c in fleet.release.COMPONENTS}}
+    f.cards["drone1"] = {"images": {}, "containers": [{"image": f"x/castor-{c}@{D[c]}"} for c in ("vehicle", "system")]}
+    f.cards["payload"] = dict(f.cards["drone1"])
+    assert f.lacks(f.hosts[0], meta, compose) == {f"castor-{c}": D[c] for c in ("localization", "planning")} and f.lacks(f.hosts[1], meta, compose) == {}
+    f.cards["drone1"]["images"] = {c: [{"digest": D[c]}] for c in ("localization", "planning")}
+    assert f.lacks(f.hosts[0], meta, compose) == {}
+
+
+def test_pull_goes_on(tmp_path, monkeypatch):
+    """A pull whose connection breaks is started again once the Pi is back; a failed one is not, nor a restart."""
+    f = bare(tmp_path, monkeypatch, [{"name": "drone1", "slot": 1}])
+    answers, calls = [None, None, True], []
+
+    def once(h, rid, path, pull):
+        calls.append(pull)
+        return answers.pop(0)
+    f.once, f.back = once, lambda h: True
+    assert f.run_update(f.hosts[0], "a", "x", True) and calls == [True] * 3
+    answers[:] = [False, True]
+    assert not f.run_update(f.hosts[0], "a", "x", True) and len(calls) == 4
+    answers[:] = [None, True]
+    assert not f.run_update(f.hosts[0], "a", "x", False) and len(calls) == 5
+    f.back, answers[:] = (lambda h: False), [None, True]
+    assert not f.run_update(f.hosts[0], "a", "x", True) and len(calls) == 6
+    f.server.stop()
+    c = " ".join(fleet.ssh_cmd(f.hosts[0], "x", (20001, 5000)))
+    assert "-R 127.0.0.1:20001:127.0.0.1:5000" in c and "ControlPath=none" in c and "ExitOnForwardFailure=yes" in c and "ControlMaster" not in c
+
+
+def test_interfaces(tmp_path, monkeypatch):
+    """Real adapters only, connected ones first; which one counts; ssh goes through the chosen one only."""
+    net = fleet.net
+    for d, sub in (("wlo1", "device wireless"), ("enp4s0", "device"), ("wlx00", "phy80211"), ("docker0", "bridge"), ("lo", "")):
+        for x in ["."] + sub.split():
+            (tmp_path / "net" / d / x).mkdir(parents=True, exist_ok=True)
+    (tmp_path / "usb1" / "1-2").mkdir(parents=True)
+    (tmp_path / "net" / "wlx00" / "device").symlink_to(tmp_path / "usb1" / "1-2")
+    ips = {"wlo1": "192.168.1.7", "wlx00": "10.0.0.2", "docker0": "172.17.0.1"}
+    monkeypatch.setattr(net, "SYS", str(tmp_path / "net"))
+    monkeypatch.setattr(net, "address", lambda d: ips.get(d, ""))
+    monkeypatch.setattr(net, "wifi", lambda d: {"wlo1": ("home", 80), "wlx00": ("castor-wifi", 30)}[d])
+    rows = net.interfaces()
+    assert [(i["dev"], i["kind"], i["ssid"], i["state"]) for i in rows] == [
+        ("wlo1", "Wi-Fi", "home", "norm"), ("wlx00", "USB Wi-Fi", "castor-wifi", "warn"), ("enp4s0", "Wired", "", "off")]
+    routes = {"192.0.2.1": "192.168.1.7", "10.0.0.5": "10.0.0.2"}
+    monkeypatch.setattr(net, "source", lambda to="192.0.2.1": routes.get(to, ""))
+    assert net.used(rows, "")["dev"] == "wlo1" and net.used(rows, "", "10.0.0.5")["dev"] == "wlx00" and net.used(rows, "enp4s0")["dev"] == "enp4s0"
+    assert net.used(rows, "gone")["state"] == "bad" and net.used([], "")["state"] == "off"
+    h = fleet.normalize({"name": "drone1", "slot": 1})
+    assert "ProxyCommand" not in " ".join(fleet.ssh_cmd(h, "x"))
+    plain = fleet.control_path()
+    monkeypatch.setattr(fleet, "VIA", "wlx00")
+    for c in (fleet.ssh_cmd(h, "x"), fleet.ssh_cmd(h, "x", (20001, 5000))):
+        assert any(o.startswith("ProxyCommand=") and o.endswith("via.py wlx00 %h %p") for o in c) and "ProxyUseFdpass=yes" in c
+    assert fleet.control_path() != plain                # a shared connection made through another interface is not used
+    assert fleet.ssh_error("mm_receive_fd: x\nproxy dialer did not pass back a connection")[1] == "No answer"
+    monkeypatch.setattr(fleet, "VIA", "enp4s0")
+    assert fleet.ssh_error("proxy dialer did not pass back a connection")[1] == "enp4s0 is not connected"
+
+
+def test_offline_versions(tmp_path, monkeypatch):
+    """Without internet the versions to switch to are those on this laptop."""
+    f = bare(tmp_path, monkeypatch, [{"name": "drone1", "slot": 1}])
+    ix = fleet.release.Index(str(tmp_path / "releases"))
+    ix.images.update({f"castor-planning:{v}": {"digest": D[k], "version": v, "interfaces": "m1"} for v, k in (("1.0.1", "old"), ("1.10.0", "planning"), ("1.9.0", "system"))})
+    ix.save()
+
+    def gone():
+        raise OSError("no internet")
+    monkeypatch.setattr(fleet.release, "online", gone)
+    f.store.has = lambda d: d != D["system"]
+    f.releases()
+    assert [(i["version"], i["laptop"]) for i in f.offered["planning"]] == [("1.10.0", True), ("1.0.1", True)] and f.deploy_note[1] == "warn"
+    card = fleet.summarize({"name": "drone1"}, fleet.parse_probe(V_OUT), 10)
+    p = {x["name"]: x for x in fleet.parts(card, f.offered)}
+    assert [c["text"] for c in p["planning"]["choices"]] == ["1.10.0, on this laptop", "1.0.1, on the Pi"] or p["planning"]["choices"]
+
+
 def test_list_of_pis(tmp_path):
     """The Add and Edit form: what it refuses, what it fills in, what it keeps; and fleet.json stays short."""
     hosts = fleet.inventory(str(tmp_path / "fleet.json"))

@@ -12,10 +12,11 @@ versions, never by R.
 Switching one component on one Pi makes a release too (derive): the Pi's own, with one image
 exchanged, under the id <R12>-<6 hex of its digests>.
 
-Made here from the public registry and GitHub, so CI needs nothing new; a release made while
-online is usable offline. Registry is plain HTTP API calls (anonymous pull tokens), so the same
-code later reads the ground station's own registry. What was read about a published version or a
-revision is kept in <state>/releases/index.json: neither changes.
+Made here from the public registry and GitHub, so CI needs nothing new. The file holds no image,
+only their digests: the images themselves are downloaded once to this laptop (store.py), and the
+Pis copy them from there. Registry is plain HTTP API calls with anonymous pull tokens. What was
+read about a published version or a revision is kept in <state>/releases/index.json: neither
+changes.
 """
 import concurrent.futures
 import hashlib
@@ -69,32 +70,40 @@ class Registry:
     def __init__(self, host=REGISTRY, org=ORG, scheme="https", timeout=20):
         self.base, self.org, self.timeout, self.tokens = f"{scheme}://{host}", org, timeout, {}
 
-    def open(self, repo, path, accept=None):
-        h = dict(UA, **({"Accept": accept} if accept else {}))
-        if repo in self.tokens:
-            h["Authorization"] = "Bearer " + self.tokens[repo]
-        req = urllib.request.Request(f"{self.base}/v2/{self.org}/{repo}/{path}", headers=h)
+    def open(self, repo, path, accept=None, headers=None, renew=True):
+        req = urllib.request.Request(f"{self.base}/v2/{self.org}/{repo}/{path}", headers=dict(UA, **(headers or {})))
+        if accept:
+            req.add_header("Accept", accept)
+        if repo in self.tokens:         # for the registry only, not for the file store it redirects a layer to
+            req.add_unredirected_header("Authorization", "Bearer " + self.tokens[repo])
         try:
             return urllib.request.urlopen(req, timeout=self.timeout)
         except urllib.error.HTTPError as e:
-            if e.code != 401 or repo in self.tokens:
+            if e.code != 401 or not renew:
                 raise
-            # Bearer challenge: ask the realm for an anonymous pull token (public packages)
+            # Bearer challenge (no token yet, or it ran out): ask the realm for an anonymous pull token
             p = dict(re.findall(r'(\w+)="([^"]*)"', e.headers.get("WWW-Authenticate", "")))
+            if "realm" not in p:
+                raise
             q = urllib.parse.urlencode({"service": p.get("service", ""), "scope": f"repository:{self.org}/{repo}:pull"})
             with urllib.request.urlopen(urllib.request.Request(f"{p['realm']}?{q}", headers=UA), timeout=self.timeout) as r:
                 t = json.load(r)
             self.tokens[repo] = t.get("token") or t.get("access_token", "")
-            return self.open(repo, path, accept)
+            return self.open(repo, path, accept, headers, renew=False)
 
     def tags(self, repo):
         with self.open(repo, "tags/list?n=10000") as r:
             return json.load(r).get("tags") or []
 
+    def raw(self, repo, ref):
+        """(digest, bytes) of a tag's or digest's index or manifest."""
+        with self.open(repo, f"manifests/{ref}", MANIFESTS) as r:
+            return r.headers["Docker-Content-Digest"], r.read()
+
     def manifest(self, repo, ref):
         """(digest, document) of a tag or digest."""
-        with self.open(repo, f"manifests/{ref}", MANIFESTS) as r:
-            return r.headers["Docker-Content-Digest"], json.load(r)
+        digest, data = self.raw(repo, ref)
+        return digest, json.loads(data)
 
     def info(self, repo, ref, arch="arm64"):
         """One image as a release keeps it: its digest and what its labels say (those of the arm64
@@ -207,10 +216,25 @@ def service_images(compose):
     return found
 
 
+def needs(compose, role):
+    """The services a Pi of this role runs: the payload only those without a compose profile."""
+    out, svc = set(), None
+    for line in compose.partition("\nservices:")[2].splitlines():
+        if re.match(r"^\S", line):
+            break
+        m = re.match(r"^  ([A-Za-z0-9_.-]+):\s*$", line)
+        if m:
+            svc = m.group(1)
+            out.add(svc)
+        elif svc and role == "payload" and re.match(r"^    profiles:", line):
+            out.discard(svc)
+    return out
+
+
 def images_override(meta, services):
-    """The compose override naming every image by digest; the registry stays a variable."""
+    """The compose override naming every image by digest."""
     out = [f"# CASTOR release {meta['id']} (castor-main {meta['rev'][:12]}): every image by digest.",
-           "# The registry is CASTOR_REGISTRY from /etc/castor/stack.env: GHCR, or the ground station's copy.",
+           "# GHCR is where they were published; a Pi gets them from the dashboard's laptop under that name.",
            "services:"]
     for svc, repo in services.items():
         out += [f"  {svc}:", f"    image: ${{CASTOR_REGISTRY:-{REGISTRY}/{ORG}}}/{repo}@{meta['digests'][repo]}"]
@@ -314,11 +338,23 @@ def read(rid, out=DIR):
         return None
 
 
-def local(out=DIR):
-    """Releases already made here, newest first: [{id, rev, title, date, versions, ...}]."""
+def bundles(out=DIR):
+    """The metadata of every release made here, a switched Pi's own (derive) included."""
     try:
-        ids = [m.group(1) for m in (re.fullmatch(r"castor-release-([0-9a-f]{12})\.tar\.gz", n) for n in os.listdir(out)) if m]
+        ids = [m.group(1) for m in (re.fullmatch(r"castor-release-([0-9a-f]{12}(?:-[0-9a-f]{6})?)\.tar\.gz", n) for n in os.listdir(out)) if m]
     except OSError:
         return []
-    rows = [dict(m, versions=versions(m)) for m in (read(i, out) for i in ids) if m]
+    return [m for m in (read(i, out) for i in ids) if m]
+
+
+def local(out=DIR):
+    """Releases already made here, newest first: [{id, rev, title, date, versions, ...}]."""
+    rows = [dict(m, versions=versions(m)) for m in bundles(out) if "-" not in m["id"]]
     return sorted(rows, key=lambda r: r.get("date", ""), reverse=True)
+
+
+def known(out=None):
+    """{component: [its versions read about so far, newest first]}, without asking the registry."""
+    images = Index(out).images
+    rows = {c: [dict(i, version=k.partition(":")[2]) for k, i in images.items() if k.startswith(f"castor-{c}:")] for c in COMPONENTS}
+    return {c: sorted(l, key=lambda i: order(i["version"]), reverse=True) for c, l in rows.items()}

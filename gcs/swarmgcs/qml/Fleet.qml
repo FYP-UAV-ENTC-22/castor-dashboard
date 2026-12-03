@@ -11,6 +11,9 @@ Item {
     function apply() { gcs.fleetFilter(p.src, p.level, find.text) }
     function toggle(n) { p.targets = p.targets.indexOf(n) >= 0 ? p.targets.filter(x => x !== n) : p.targets.concat([n]) }
     function open(n) { p.src = ""; gcs.fleetSelect(n); p.apply(); p.view = "pi" }
+    readonly property var rel: gcs.fleetReleases.find(r => r.id === rels.currentValue) || ({})
+    readonly property string relList: JSON.stringify(gcs.fleetReleases.map(r => ({ text: r.text, value: r.id })))
+    readonly property bool working: (gcs.fleetDeployNote[0] || "").slice(-3) === "..."       // one download or deploy at a time
     readonly property int online: gcs.fleet.filter(x => x.ms !== undefined).length
     ColumnLayout { anchors { fill: parent; margins: 8 } spacing: 8
         RowLayout { Layout.fillWidth: true; Layout.maximumHeight: T.control; spacing: 8
@@ -35,20 +38,25 @@ Item {
                 Label_ { visible: gcs.fleet.length === 0; Layout.fillWidth: true; Layout.preferredHeight: 60; horizontalAlignment: Text.AlignHCenter; text: "No Pis in the list: Add Pi"; color: T.dim } }
             PiView { id: pi; visible: p.view === "pi"; width: fl.inner; h: gcs.fleetHost; onEdit: { form.load(gcs.fleetHost); p.view = "form" } onGone: p.view = "cards" }
             PiForm { id: form; visible: p.view === "form"; width: fl.inner; onDone: name => { if (name && form.old) p.open(name); else p.view = "cards" } } }
-        // deploy: a release (castor-main build, every image by digest) to the chosen Pis
-        Rectangle { id: strip; readonly property bool two: width < dep.width + 330       // the status goes under the controls
-            visible: p.view === "cards"; Layout.fillWidth: true; Layout.preferredHeight: two ? 62 : 40; color: T.panel; border.color: T.line; radius: 4
-            Row { id: dep; x: 12; y: 6; spacing: 8
-                Label_ { text: "Release"; font.weight: Font.DemiBold; height: T.control }
-                Combo { id: rel; width: 450; model: gcs.fleetReleases.map(r => ({ text: r.text, value: r.id })) }
-                Label_ { text: "to"; height: T.control; color: T.dim }
+        // deploy: a release (castor-main build, every image by digest), first to this laptop, from here to the chosen Pis
+        Rectangle { visible: p.view === "cards"; Layout.fillWidth: true; Layout.preferredHeight: 74; color: T.panel; border.color: T.line; radius: 4
+            Row { x: 12; y: 6; spacing: 8
+                Label_ { text: "Release"; font.weight: Font.DemiBold; height: T.control; width: 66 }
+                // the list as text: what is said about a release must not close the open menu or reset the choice
+                Combo { id: rels; width: 540; model: JSON.parse(p.relList || "[]")
+                    property string kept: ""; onActivated: kept = currentValue; onModelChanged: currentIndex = Math.max(0, model.findIndex(x => x.value === kept)) }
+                Btn { visible: !p.rel.here; text: "Download to this laptop"; enabled: !!p.rel.id && !p.working; onClicked: gcs.fleetDownload(p.rel.id) }
+                Label_ { visible: !!p.rel.here; height: T.control; text: "On this laptop, " + (p.rel.size || ""); color: T.state("good"); font.pixelSize: T.small }
+                ConfirmBtn { visible: !!p.rel.here; label: "Delete"; ask: "Delete the copy?"; enabled: !p.working; onConfirmed: gcs.fleetForget(p.rel.id) } }
+            Row { id: dep; x: 12; y: 40; spacing: 8
+                Label_ { text: "To"; font.weight: Font.DemiBold; height: T.control; width: 66 }
                 Repeater { model: gcs.fleet.length
                     Chip { required property int index; readonly property var hh: gcs.fleet[index] || ({}); y: 2
                         text: hh.title || ""; on: p.targets.indexOf(hh.name) >= 0; onClicked: p.toggle(hh.name) } }
-                Btn { primary: true; text: "Deploy"; enabled: rel.currentIndex >= 0 && p.targets.length > 0
-                    onClicked: gcs.fleetDeploy(p.targets, rel.currentValue) } }
-            Label_ { x: strip.two ? 12 : dep.width + 28; y: strip.two ? 34 : 6; width: strip.width - x - 12; height: strip.two ? 22 : T.control
-                text: gcs.fleetDeployNote[0] || "Pis pull first; they restart only if every pull worked"; font.pixelSize: T.small
+                Btn { primary: true; text: "Deploy"; enabled: !!p.rel.id && p.targets.length > 0 && !p.working
+                    onClicked: gcs.fleetDeploy(p.targets, p.rel.id) } }
+            Label_ { anchors { left: dep.right; leftMargin: 16; right: parent.right; rightMargin: 12 } y: 40; height: T.control
+                text: gcs.fleetDeployNote[0] || "Pis copy the images from this laptop; they restart only if every Pi has them"; font.pixelSize: T.small
                 color: gcs.fleetDeployNote[1] ? T.state(gcs.fleetDeployNote[1]) : T.faint } }
         // team keys: who besides this laptop may log in to the Pis (a marked block of authorized_keys)
         Rectangle { visible: p.view === "cards"; Layout.fillWidth: true; Layout.preferredHeight: 40; color: T.panel; border.color: T.line; radius: 4

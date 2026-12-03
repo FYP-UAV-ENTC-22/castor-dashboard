@@ -26,8 +26,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 # Qt's xcb platform plugin and Mesa (software GL works without a GPU; /dev/dri gives
 # hardware GL), sound playback (paplay to the host's PipeWire/Pulse socket), .local
-# names through the host's avahi socket, SSH for the fleet, and the Docker CLI for the
-# ground-station registry and image pulls.
+# names through the host's avahi socket, SSH for the fleet, and the Docker CLI (not used
+# yet: release images are downloaded and handed to the Pis without it, see store.py).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         python3 python3-venv ca-certificates curl gnupg \
