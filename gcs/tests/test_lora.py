@@ -1,0 +1,125 @@
+import os, pty, struct, sys, time, tty, multiprocessing as mp
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+R = os.path.abspath(os.path.join(os.path.dirname(__file__), "..")); sys.path[:0] = [R]
+from swarmgcs import lora
+
+NAMES = ["Drone 1", "Drone 2", "Drone 3", "Drone 4"]
+
+
+def frame(drones, stream=True, real=True, seq=7):
+    """The payload ESP's status frame (main/lora_link.cpp)."""
+    b = struct.pack("<BBHBB", 0xCA, 1, seq, (1 if stream else 0) | (2 if real else 0), len(drones))
+    for d in drones:
+        t = lambda v: 0xFFFF if v is None else round(v * 10)
+        f = (1 if d.get("wifi", True) else 0) | (2 if d.get("session", True) else 0) | (4 if d.get("report", True) else 0) | \
+            (8 if d.get("p50") is not None else 0)
+        b += struct.pack("<BBbBHHHH", d["num"], f, d.get("rssi", -52), d.get("rate", 71),
+                         t(d.get("p50")), t(d.get("p99")), t(d.get("max")), d.get("since", 5))
+    return b
+
+
+GOOD = [{"num": 1, "p50": 1.6, "p99": 9.5, "max": 27.7}, {"num": 2, "rssi": -61, "p50": 2.1, "p99": 25.0, "max": 115.0},
+        {"num": 3, "wifi": False, "session": False, "report": False, "rssi": 0, "rate": 0, "since": 0xFFFF}]
+
+
+def test_decode_and_rows():
+    f = lora.decode(frame(GOOD))
+    assert f["seq"] == 7 and f["stream"] and f["time_real"] and len(f["drones"]) == 3
+    d1, d2, d3 = f["drones"]
+    assert d1 == {"num": 1, "wifi": True, "session": True, "report": True, "rssi": -52, "rate": 71,
+                  "p50": 1.6, "p99": 9.5, "max": 27.7, "since": 5}
+    assert d3["rssi"] is None and d3["since"] is None and d3["p99"] is None
+    r1, r2, r3 = (lora.drone_row(d, True, NAMES) for d in f["drones"])
+    assert (r1["state"], r1["link"], r1["rate"], r1["p99"], r1["max"], r1["wifi"]) == ("good", "Connected", "71 Hz", "9.5 ms", "27.7 ms", "-52 dBm")
+    assert r2["p99S"] == "warn" and r2["maxS"] == "warn" and r2["max"] == "115 ms"
+    assert (r3["state"], r3["link"], r3["p99"]) == ("bad", "Not on castor-wifi", "--")
+    # a drone on an older release sends no delay: the rest still shows
+    old = lora.decode(frame([{"num": 2}]))["drones"][0]
+    assert old["p99"] is None and lora.drone_row(old, True, NAMES)["state"] == "good"
+    assert lora.drone_row(dict(d1, rate=30), True, NAMES)["link"] == "Few poses"
+    assert lora.drone_row(d1, False, NAMES)["state"] == "off"
+    assert lora.decode(b"\xca\x02" + bytes(10)) is None and lora.decode(frame(GOOD)[:20]) is None and lora.decode(b"") is None
+    assert lora.parse_line("ALIVE castor-lora-ground rx=3 crc=0 tx=0") == ("alive", None)
+    assert lora.parse_line("PKT -61.0 9.5 ca01") == ("pkt", (-61.0, 9.5, b"\xca\x01"))
+    assert lora.parse_line("PKT junk") == (None, None) and lora.parse_line("S t=1 bw=20") == (None, None)
+
+
+def fake_receiver():
+    """A pty that talks like firmware/lora_ground."""
+    m, s = pty.openpty()
+    tty.setraw(s)
+    return m, os.ttyname(s)
+
+
+def test_reader_states():
+    m, path = fake_receiver()
+    link = lora.LoraLink(lambda: path)
+    assert link.view(NAMES)["state"] == "off"
+    link.start()
+    try:
+        end = time.time() + 5           # like the receiver, repeat: opening the port drops what was waiting
+        while link.view(NAMES)["state"] != "warn" and time.time() < end:
+            os.write(m, b"CASTOR-LORA-GROUND 1 B2B connector kit\nALIVE castor-lora-ground rx=0 crc=0 tx=0\n")
+            time.sleep(.2)
+        v = link.view(NAMES)
+        assert v["text"] == "Receiver ready, payload not heard yet" and v["drones"] == []
+        os.write(m, f"PKT -63.0 9.8 {frame(GOOD).hex()}\n".encode())
+        end = time.time() + 5
+        while link.view(NAMES)["state"] != "good" and time.time() < end:
+            time.sleep(.05)
+        v = link.view(NAMES)
+        assert v["state"] == "good" and v["signal"] == "-63 dBm, SNR 9.8 dB" and v["stream"] == "On" and v["time"] == "Real"
+        assert [r["state"] for r in v["drones"]] == ["good", "good", "bad"]
+        late = link.view(NAMES, now=time.time() + 6)            # receiver silent, payload too
+        assert late["state"] == "off" and late["drones"][0]["state"] == "off"
+        os.write(m, b"ALIVE castor-lora-ground rx=1 crc=0 tx=0\n")
+        time.sleep(.3)
+        stale = link.view(NAMES, now=link.frame_t + 6)
+        assert stale["state"] in ("bad", "off") and all(r["state"] == "off" for r in stale["drones"])
+    finally:
+        link.stop(); link.join(3); os.close(m)
+
+
+def test_auto_skips_other_ports(monkeypatch):
+    class P:
+        def __init__(s, dev, vid, sn): s.device, s.vid, s.serial_number = dev, vid, sn
+    ports = [P("/dev/ttyACM0", 0x303A, "B8:1F"), P("/dev/ttyUSB0", 0x0403, "x"), P("/dev/ttyACM1", 0x2DAE, "px4")]
+    monkeypatch.setattr(lora.list_ports, "comports", lambda: ports)
+    link = lora.LoraLink(lambda: "auto")
+    assert link.candidates() == ["/dev/ttyACM0"]          # Espressif USB only, not radios or flight controllers
+    link.ignored.add(("/dev/ttyACM0", "B8:1F"))
+    assert link.candidates() == []
+    ports.pop(0)
+    link.candidates()
+    assert link.ignored == set()                           # unplugged: forgotten
+
+
+def test_control_page(tmp_path, monkeypatch):
+    from swarmgcs import config, app as A
+    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtQml import QQmlApplicationEngine
+    from PySide6.QtQuickControls2 import QQuickStyle
+    from PySide6.QtCore import QUrl, qInstallMessageHandler
+    m, path = fake_receiver()
+    monkeypatch.setattr(config, "load", lambda: dict(config.DEFAULTS, lora_port=path, mirror=False, autoconnect=False,
+                                                     log_dir=str(tmp_path / "l")))
+    warnings = []; qInstallMessageHandler(lambda t, c, msg: warnings.append(msg))
+    QQuickStyle.name() == "Basic" or QQuickStyle.setStyle("Basic"); app = QGuiApplication.instance() or QGuiApplication([])
+    conn, other = mp.Pipe()
+    g = A.Bridge(conn)
+    e = QQmlApplicationEngine(); e.rootContext().setContextProperty("gcs", g)
+    e.load(QUrl.fromLocalFile(os.path.join(R, "swarmgcs/qml/Main.qml"))); assert e.rootObjects(), warnings
+    try:
+        w = e.rootObjects()[0]; w.setProperty("page", 5)
+        end = time.time() + 6
+        while g.ctrl["state"] != "good" and time.time() < end:
+            os.write(m, f"ALIVE castor-lora-ground rx=1 crc=0 tx=0\nPKT -63.0 9.8 {frame(GOOD).hex()}\n".encode())
+            for _ in range(10):
+                app.processEvents(); time.sleep(.02)
+        assert g.ctrl["state"] == "good" and len(g.ctrl["drones"]) == 3
+        for _ in range(20):
+            app.processEvents(); time.sleep(.02)
+        w.grabWindow().save(os.environ.get("SHOT", str(tmp_path / "ctrl.png")))
+        assert not [x for x in warnings if "Control.qml" in x], warnings
+    finally:
+        g.lora.stop(); os.close(m)
