@@ -14,7 +14,7 @@ Item {
                     Rectangle { width: 8; height: 8; radius: 4; color: T.state(c.state) }
                     Label_ { text: c.text; color: c.state === "off" ? T.dim : T.text; Layout.fillWidth: true }
                     Label_ { text: c.signal ? "LoRa " + c.signal + (c.age ? ", " + c.age : "") : c.port ? c.port : ""; color: T.dim; font.pixelSize: T.small } }
-                Label_ { visible: c.stream !== ""; text: "Pose stream " + c.stream + "    ESP time: " + c.time; color: T.dim; font.pixelSize: T.small }
+                Label_ { visible: c.stream !== ""; text: "Pose stream: " + c.stream + "    Flight controller: " + c.fc + "    ESP time: " + c.time; color: T.dim; font.pixelSize: T.small }
                 Rectangle { Layout.fillWidth: true; height: 1; color: T.line; visible: c.drones.length > 0 }
                 Row { visible: c.drones.length > 0; spacing: 0
                     Repeater { model: cols; Label_ { required property var modelData; width: modelData[1]; text: modelData[0]; color: T.dim; font.pixelSize: T.small } } }

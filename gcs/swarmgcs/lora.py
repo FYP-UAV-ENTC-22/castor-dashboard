@@ -9,7 +9,9 @@ Receiver lines:  "ALIVE castor-lora-ground rx=.. crc=.. tx=.."  every 2 s (how t
                  "PKT <rssi dBm> <snr dB> <hex>"                 every packet with a good CRC
 
 Status frame v1, little endian (payload ESP: main/lora_link.cpp):
-  0 u8 0xCA, 1 u8 version 1, 2 u16 seq, 4 u8 flags (bit0 stream on, bit1 ESP time real), 5 u8 n,
+  0 u8 0xCA, 1 u8 version 1, 2 u16 seq, 4 u8 flags, 5 u8 n,
+  flags: bit0 poses going out, bit1 ESP time real (laptop/GPS), bit2 flight controller heard,
+         bit3 test pose instead of the FC, bit4 stream switched on, bit5 FC armed, bit6 time from GPS
   then n x 12 bytes: u8 drone number, u8 flags (bit0 on castor-wifi, bit1 stream session open,
   bit2 drone's report fresh, bit3 delay valid), i8 Wi-Fi RSSI [dBm], u8 poses in the last second,
   u16 delay median, u16 p99, u16 max [0.1 ms, 0xFFFF none], u16 time since the newest pose [ms].
@@ -47,7 +49,22 @@ def decode(data: bytes):
                        "rssi": rssi if f & 1 else None, "rate": rate if f & 4 else None,
                        "p50": ms(p50) if f & 8 else None, "p99": ms(p99) if f & 8 else None,
                        "max": ms(mx) if f & 8 else None, "since": None if since == 0xFFFF else since})
-    return {"seq": seq, "stream": bool(flags & 1), "time_real": bool(flags & 2), "drones": drones}
+    return {"seq": seq, "stream": bool(flags & 1), "time_real": bool(flags & 2), "fc": bool(flags & 4),
+            "test": bool(flags & 8), "enabled": bool(flags & 16), "armed": bool(flags & 32), "gps_time": bool(flags & 64),
+            "drones": drones}
+
+
+def stream_text(f):
+    """What the pose stream is doing, in a few words."""
+    if not f["enabled"]:
+        return "Off"
+    if f["stream"]:
+        return "On, test pose" if f["test"] else "On"
+    if not f["test"] and not f["fc"]:
+        return "No flight controller"
+    if not f["test"]:
+        return "Waiting for the flight controller's position (GPS)"
+    return "Not sending"
 
 
 def parse_line(line: str):
@@ -63,14 +80,14 @@ def parse_line(line: str):
     return None, None
 
 
-def drone_row(d, stream, names):
+def drone_row(d, stream, names, idle="Stream off"):
     """What the panel shows for one drone."""
     name = names[d["num"] - 1] if 1 <= d["num"] <= len(names) else f"Drone {d['num']}"
     fmt = lambda v, u: "--" if v is None else (f"{v:.1f} {u}" if v < 100 else f"{v:.0f} {u}")
     if not d["wifi"]:
         state, link = "bad", "Not on castor-wifi"
     elif not stream:
-        state, link = "off", "Stream off"
+        state, link = "off", idle
     elif not d["session"]:
         state, link = "warn", "No stream session"
     elif not d["report"]:
@@ -183,13 +200,16 @@ class LoraLink(threading.Thread):
             state, text = "bad", f"Payload not heard for {age:.0f} s"
         else:
             state, text = "good", "Payload heard"
-        rows = [drone_row(d, f["stream"], names) for d in f["drones"]] if f else []
+        st = stream_text(f) if f else ""
+        idle = "No poses: " + st[0].lower() + st[1:] if st not in ("Off", "") else "Stream off"
+        rows = [drone_row(d, f["stream"], names, idle) for d in f["drones"]] if f else []
         if f and not heard:
             for r in rows:
                 r["state"] = "off"      # old values, shown greyed
         return {"state": state, "text": text, "port": port.replace("/dev/", "") if rx else "",
                 "age": "" if age is None else (f"{age:.1f} s ago" if age < 60 else f"{age / 60:.0f} min ago"),
                 "signal": "" if rssi is None else f"{rssi:.0f} dBm, SNR {snr:.1f} dB",
-                "stream": "" if f is None else ("On" if f["stream"] else "Off"),
-                "time": "" if f is None else ("Real" if f["time_real"] else "ESP's own clock"),
+                "stream": st,
+                "fc": "" if f is None else ("Armed" if f["armed"] else "Disarmed") if f["fc"] else "Not heard",
+                "time": "" if f is None else ("GPS" if f["gps_time"] else "Real" if f["time_real"] else "ESP's own clock"),
                 "drones": rows}

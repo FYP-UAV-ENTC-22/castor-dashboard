@@ -6,9 +6,11 @@ from swarmgcs import lora
 NAMES = ["Drone 1", "Drone 2", "Drone 3", "Drone 4"]
 
 
-def frame(drones, stream=True, real=True, seq=7):
+def frame(drones, stream=True, real=True, seq=7, fc=True, test=False, enabled=True, armed=False, gps=False):
     """The payload ESP's status frame (main/lora_link.cpp)."""
-    b = struct.pack("<BBHBB", 0xCA, 1, seq, (1 if stream else 0) | (2 if real else 0), len(drones))
+    flags = (1 if stream else 0) | (2 if real else 0) | (4 if fc else 0) | (8 if test else 0) | (16 if enabled else 0) | \
+            (32 if armed else 0) | (64 if gps else 0)
+    b = struct.pack("<BBHBB", 0xCA, 1, seq, flags, len(drones))
     for d in drones:
         t = lambda v: 0xFFFF if v is None else round(v * 10)
         f = (1 if d.get("wifi", True) else 0) | (2 if d.get("session", True) else 0) | (4 if d.get("report", True) else 0) | \
@@ -39,6 +41,11 @@ def test_decode_and_rows():
     assert lora.drone_row(dict(d1, rate=30), True, NAMES)["link"] == "Few poses"
     assert lora.drone_row(d1, False, NAMES)["state"] == "off"
     assert lora.decode(b"\xca\x02" + bytes(10)) is None and lora.decode(frame(GOOD)[:20]) is None and lora.decode(b"") is None
+    st = lambda **k: lora.stream_text(lora.decode(frame([], **k)))
+    assert st() == "On" and st(test=True) == "On, test pose" and st(enabled=False, stream=False) == "Off"
+    assert st(stream=False, fc=False) == "No flight controller"
+    assert st(stream=False) == "Waiting for the flight controller's position (GPS)"
+    assert lora.decode(frame([], armed=True, gps=True))["gps_time"]
     assert lora.parse_line("ALIVE castor-lora-ground rx=3 crc=0 tx=0") == ("alive", None)
     assert lora.parse_line("PKT -61.0 9.5 ca01") == ("pkt", (-61.0, 9.5, b"\xca\x01"))
     assert lora.parse_line("PKT junk") == (None, None) and lora.parse_line("S t=1 bw=20") == (None, None)
@@ -69,11 +76,18 @@ def test_reader_states():
             time.sleep(.05)
         v = link.view(NAMES)
         assert v["state"] == "good" and v["signal"] == "-63 dBm, SNR 9.8 dB" and v["stream"] == "On" and v["time"] == "Real"
+        assert v["fc"] == "Disarmed"
         assert [r["state"] for r in v["drones"]] == ["good", "good", "bad"]
         late = link.view(NAMES, now=time.time() + 6)            # receiver silent, payload too
         assert late["state"] == "off" and late["drones"][0]["state"] == "off"
         os.write(m, b"ALIVE castor-lora-ground rx=1 crc=0 tx=0\n")
         time.sleep(.3)
+        os.write(m, f"PKT -63.0 9.8 {frame(GOOD, stream=False).hex()}\n".encode())
+        end = time.time() + 5
+        while link.view(NAMES)["stream"] != "Waiting for the flight controller's position (GPS)" and time.time() < end:
+            time.sleep(.05)
+        w = link.view(NAMES)
+        assert w["drones"][0]["state"] == "off" and w["drones"][0]["link"] == "No poses: waiting for the flight controller's position (GPS)"
         stale = link.view(NAMES, now=link.frame_t + 6)
         assert stale["state"] in ("bad", "off") and all(r["state"] == "off" for r in stale["drones"])
     finally:
