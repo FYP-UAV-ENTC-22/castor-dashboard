@@ -96,12 +96,19 @@ block in each answering Pi's `~/.ssh/authorized_keys` and leaves every other lin
 without one the dashboard starts from the keys it finds on the Pis, so a new laptop
 never wipes the others'. Each card's "Team keys" row says whether that Pi is up to date.
 
-**FC check** (on each card) listens on the Pi's flight controller port for a few
-seconds and shows what it hears: autopilot, system id, armed or not, flight mode
-(details in the log view as `fc` lines). It only listens: `gcs/swarmgcs/pi/fc-check`
-opens the port read-only and reports the UART's transmit counter to show nothing was
-sent. It does not run while the stack owns the port (`fc.enabled: true`). "silent"
-means no byte arrived: the FC is off, not wired, or its port sends nothing.
+**FC check** (on each card) shows what the Pi receives from its flight controller; the
+received data is in the log view as `fc` lines. It only listens
+(`gcs/swarmgcs/pi/fc-check`), in one of two ways:
+
+- `fc.enabled: false`: it opens the port read-only for a few seconds and reports the
+  UART's transmit counter to show nothing was sent. "DDS client heard" is the normal
+  result: PX4's uXRCE-DDS client asks for an agent once per second, and sends no data
+  until the stack answers. A port still set to MAVLink is recognised too. "silent" means
+  no byte arrived: the FC is off, not wired, or its port sends nothing.
+- `fc.enabled: true`: the stack owns the port, so the check subscribes to the PX4 topics
+  inside the vehicle container for a few seconds and lists each topic's rate and the
+  latest attitude, IMU, position, battery, GPS and status values. It runs at the lowest
+  CPU priority and may lose samples.
 
 ### Set up a Pi, deploy a release
 
@@ -114,9 +121,10 @@ the docker and dialout groups, `/etc/castor/robot.yaml` written from the naming
 convention (drone N: id N, namespace `droneN`, team slot N-1; the payload: role
 `payload`; the FC link off), `stack.env`, `/var/lib/castor/{models,releases}` and
 `castor-stack.service`, which starts the deployed release at boot and never pulls. On
-a Pi 5 drone it also enables UART0 on GPIO 14/15 (`/dev/ttyAMA0`, the FC's TELEM
-port) in `/boot/firmware/config.txt` if no uart0 overlay is there (a dated backup
-stays; the card then asks for a reboot). An existing robot.yaml is kept unless you
+a Pi 5 drone it also enables UART0 on GPIO 14/15 (the FC's TELEM port) in
+`/boot/firmware/config.txt` if no uart0 overlay is there (a dated backup stays; the
+card then asks for a reboot), and names that UART `/dev/castor-fc` by its hardware
+address, whatever its `ttyAMA` number; robot.yaml uses that name. An existing robot.yaml is kept unless you
 choose to replace it (a dated backup stays). `fleet.json` may set `id`, `namespace`,
 `team_size`, `team_index`, `hardware` and `fc` per Pi. Set up is safe to run again.
 

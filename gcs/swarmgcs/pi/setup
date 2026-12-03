@@ -20,7 +20,8 @@
 #   6. installs castor-stack.service (enabled: starts the current release at boot, never
 #      pulls) and links /usr/local/bin/castor-update to the current release's script;
 #      removes the old checkout-based castor-update unit if present
-#   7. with --uart: the uart0 overlay (a dated backup of config.txt; applies after a reboot)
+#   7. with --uart: the uart0 overlay (a dated backup of config.txt; applies after a reboot) and
+#      /dev/castor-fc, a udev name for that UART
 #
 # Only step 1 needs internet, and only if Docker is missing: images come from the
 # dashboard's laptop. It does not pull images, start the stack, reboot, or talk to the
@@ -152,5 +153,10 @@ if [ "$UART" -eq 1 ]; then
         printf '\n[all]\n# CASTOR: UART0 on GPIO 14/15 = /dev/ttyAMA0, the FC'"'"'s TELEM port\ndtoverlay=uart0-pi5\n' >> "$cfg"
         echo "    UART0 enabled in $cfg (old one kept as .bak-*): reboot the Pi for /dev/ttyAMA0"
     fi
+    # A fixed name by hardware address, so robot.yaml does not depend on the ttyAMA number.
+    printf '%s\n' '# CASTOR: /dev/castor-fc is always the UART on GPIO 14/15 (Pi 5: RP1 UART0), whatever its ttyAMA number.' \
+        'SUBSYSTEM=="tty", KERNEL=="ttyAMA*", KERNELS=="1f00030000.serial", SYMLINK+="castor-fc"' > /etc/udev/rules.d/70-castor-fc.rules
+    udevadm control --reload && udevadm trigger --action=change --subsystem-match=tty || true
+    echo "    /dev/castor-fc names the UART on GPIO 14/15"
 fi
 say "Done"

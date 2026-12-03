@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Read-only check of the flight controller's serial link (the dashboard's "FC check").
 
-Listens on the FC port for MAVLink and reports what it hears: the FC's system id, autopilot,
-armed state, flight mode, message rate and lost messages. The port is opened read-only
-(O_RDONLY), so nothing here can send a byte to the FC; the UART's own transmit counter is read
-before and after to show it. It does not run while the stack owns the port (fc.enabled: true
-in robot.yaml), because a second reader would steal the stack's bytes.
+fc.enabled: false in robot.yaml: listens on the FC port and prints what arrives. A PX4 set up for
+the CASTOR stack speaks uXRCE-DDS there: until an agent answers, its client sends one small ping
+per second and no data. A port still set to MAVLink is recognised too (system id, armed state,
+mode, lost messages). The port is opened read-only (O_RDONLY), so nothing here can send a byte to
+the FC; the UART's own transmit counter is read before and after to show it.
+
+fc.enabled: true: the stack owns the port and a second reader would steal its bytes, so the port
+is not opened. The PX4 topics are read inside the vehicle container instead: subscriptions only,
+best effort and at the lowest CPU priority, so samples may be lost but the stack is not disturbed.
 
     python3 fc-check [--device DEV] [--baud N] [--seconds S] [--config robot.yaml]
 
@@ -20,6 +24,7 @@ import os
 import re
 import select
 import struct
+import subprocess
 import termios
 import time
 
@@ -48,6 +53,113 @@ def crc16(data, crc=0xFFFF):
     return crc
 
 
+def xrce_frames(data):
+    """The uXRCE-DDS serial frames in data whose checksum is right, as payloads.
+
+    A frame is 0x7e, source, destination, length (2 bytes), payload, CRC-16/ARC (2 bytes); inside
+    it 0x7e and 0x7d are sent as 0x7d and the byte xor 0x20."""
+    out = []
+    for part in data.split(b"\x7e")[1:]:
+        b, esc = bytearray(), False
+        for x in part:
+            if x == 0x7D and not esc:
+                esc = True
+                continue
+            b.append(x ^ 0x20 if esc else x)
+            esc = False
+        n = b[2] | b[3] << 8 if len(b) >= 4 else 0
+        if n == 0 or len(b) < 6 + n:
+            continue
+        crc = 0
+        for x in b[4:4 + n]:
+            crc ^= x
+            for _ in range(8):
+                crc = crc >> 1 ^ (0xA001 if crc & 1 else 0)
+        if crc == (b[4 + n] | b[5 + n] << 8):
+            out.append(bytes(b[4:4 + n]))
+    return out
+
+
+# Runs in the vehicle container, which has rclpy and px4_msgs. It only subscribes.
+DDS_READER = r"""
+import math, sys, time
+import rclpy
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+from rosidl_runtime_py.utilities import get_message
+secs = float(sys.argv[1])
+rclpy.init()
+n = rclpy.create_node("castor_fc_check")
+t0 = time.monotonic()
+while time.monotonic() - t0 < 4:
+    rclpy.spin_once(n, timeout_sec=0.1)
+got, last = {}, {}
+def listener(t):
+    def cb(m):
+        got[t] = got.get(t, 0) + 1
+        last[t] = m
+    return cb
+for t, types in n.get_topic_names_and_types():
+    if "/fmu/out/" in t and n.count_publishers(t):
+        try:
+            n.create_subscription(get_message(types[0]), t, listener(t), QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT))
+        except Exception as e:
+            print("cannot read", t, e)
+t0 = time.monotonic()
+while time.monotonic() - t0 < secs:
+    rclpy.spin_once(n, timeout_sec=0.1)
+el = time.monotonic() - t0
+def show(name, m):
+    v = lambda a, d=2: " ".join(f"{float(x):.{d}f}" for x in a)
+    if name == "vehicle_attitude":
+        w, x, y, z = (float(q) for q in m.q)
+        r = math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
+        p = math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x))))
+        h = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+        return "roll %.1f pitch %.1f yaw %.1f deg" % tuple(math.degrees(a) for a in (r, p, h))
+    if name == "sensor_combined":
+        return f"accel {v(m.accelerometer_m_s2)} m/s2, gyro {v(m.gyro_rad)} rad/s"
+    if name == "vehicle_local_position":
+        return f"NED {v((m.x, m.y, m.z))} m, valid xy {m.xy_valid} z {m.z_valid}"
+    if name == "battery_status":
+        return f"{m.voltage_v:.2f} V"
+    if name == "vehicle_gps_position":
+        return f"fix type {m.fix_type}, {m.satellites_used} satellites"
+    if name == "vehicle_status":
+        return f"{'ARMED' if m.arming_state == 2 else 'disarmed'}, system id {m.system_id}, nav_state {m.nav_state}"
+    return ""
+for t in sorted(got, key=lambda t: -got[t]):
+    name = t.rsplit("/", 1)[1]
+    base = name.rsplit("_v", 1)[0] if name.rsplit("_v", 1)[-1].isdigit() else name
+    try:
+        s = show(base, last[t])
+    except Exception:
+        s = ""
+    if base == "vehicle_status":
+        print("status=%d %d" % (last[t].system_id, last[t].arming_state))
+    print(f"{name}: {got[t] / el:.0f} Hz" + (f", {s}" if s else ""))
+print("topics=%d" % len(got))
+"""
+
+
+def dds_data(seconds):
+    """(lines to show, number of topics with data, system id, armed) from the vehicle container."""
+    cmd = ["docker", "exec", "-i", "castor-vehicle-1", "timeout", str(int(seconds) + 20), "nice", "-n", "19",
+           "/opt/castor/entrypoint.sh", "python3", "-", str(seconds)]
+    r = subprocess.run(cmd, input=DDS_READER.encode(), capture_output=True, timeout=seconds + 30)
+    lines, topics, sysid, armed = [], None, None, False
+    for line in r.stdout.decode(errors="replace").splitlines():
+        if line.startswith("topics="):
+            topics = int(line[7:])
+        elif line.startswith("status="):
+            a, b = line[7:].split()
+            sysid, armed = int(a), b == "2"
+        elif line.strip():
+            lines.append(line)
+    if topics is None:
+        raise RuntimeError((r.stderr.decode(errors="replace").strip().splitlines() or ["no output"])[-1])
+    return lines, topics, sysid, armed
+
+
 def counters(fd):
     """The UART's rx/tx byte counters, or None if the driver has none (USB ports)."""
     try:
@@ -58,8 +170,8 @@ def counters(fd):
 
 
 def robot_fc(path):
-    """(enabled, device, robot id) from robot.yaml, read without a YAML library."""
-    enabled, device, rid, section = None, "", None, ""
+    """(enabled, device, baud, robot id) from robot.yaml, read without a YAML library."""
+    enabled, device, baud, rid, section = None, "", 0, None, ""
     try:
         for line in open(path):
             m = re.match(r"^([a-z_]+):", line)
@@ -74,11 +186,13 @@ def robot_fc(path):
                 enabled = v == "true"
             elif section == "fc" and k == "device":
                 device = v
+            elif section == "fc" and k == "baud":
+                baud = int(v) if v.isdigit() else 0
             elif section == "robot" and k == "id":
                 rid = int(v) if v.isdigit() else None
     except OSError:
         pass
-    return enabled, device, rid
+    return enabled, device, baud, rid
 
 
 def console_on(dev):
@@ -163,7 +277,8 @@ def mode(hb):
 
 
 def listen(fd, baud, seconds, quiet_after):
-    """Listen at one speed; stop early if nothing arrives, or if bytes come but no MAVLink."""
+    """Listen at one speed; stop early if nothing arrives, or if bytes come but no MAVLink.
+    The raw bytes come back too, as (seconds since the start, data)."""
     attrs = termios.tcgetattr(fd)
     attrs[0] = 0                                                  # iflag: raw
     attrs[1] = 0                                                  # oflag
@@ -172,7 +287,7 @@ def listen(fd, baud, seconds, quiet_after):
     attrs[4] = attrs[5] = SPEEDS[baud]
     termios.tcsetattr(fd, termios.TCSANOW, attrs)
     termios.tcflush(fd, termios.TCIFLUSH)
-    lis, got, t0 = Listener(), 0, time.monotonic()
+    lis, got, raw, t0 = Listener(), 0, [], time.monotonic()
     while True:
         el = time.monotonic() - t0
         if el >= seconds or (got == 0 and el >= quiet_after) or (got > 2000 and lis.frames == 0 and el >= 2):
@@ -183,8 +298,9 @@ def listen(fd, baud, seconds, quiet_after):
             except BlockingIOError:
                 continue
             got += len(data)
+            raw.append((time.monotonic() - t0, data))
             lis.feed(data)
-    return lis, got, time.monotonic() - t0
+    return lis, got, time.monotonic() - t0, raw
 
 
 def main():
@@ -194,7 +310,8 @@ def main():
     ap.add_argument("--baud", type=int, default=0)
     ap.add_argument("--seconds", type=float, default=5)
     a = ap.parse_args()
-    enabled, device, rid = robot_fc(a.config)
+    enabled, device, conf_baud, rid = robot_fc(a.config)
+    first = a.baud or conf_baud
     dev = a.device or device or "/dev/ttyAMA0"
     res = {"device": dev, "state": "off", "summary": ""}
 
@@ -203,10 +320,24 @@ def main():
         print("result=" + json.dumps(res))
 
     if enabled:
-        print(f"fc.enabled is true in {a.config}: the stack owns {dev}, so the check does not open it.")
-        return done("stack owns the port (fc on)", "off")
+        print(f"fc.enabled is true: the stack owns {dev}. Reading the PX4 topics in the vehicle container (subscribe only).")
+        try:
+            lines, topics, sysid, armed = dds_data(a.seconds)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+            print(f"warning: cannot read the topics: {e}")
+            return done("cannot read the DDS topics", "bad")
+        for line in lines:
+            print("  " + line)
+        if not topics:
+            print("No PX4 data: the FC is off, not wired, or its uXRCE-DDS client is not connected to the agent.")
+            return done("fc on, no PX4 data", "bad")
+        if rid is not None and sysid is not None and sysid != rid:
+            print(f"note: the FC's MAV_SYS_ID is {sysid}, robot.yaml's id is {rid} (they should match).")
+        who = f", sys {sysid}, {'ARMED' if armed else 'disarmed'}" if sysid is not None else ""
+        return done(f"DDS data, {topics} topics{who}", "bad" if armed else "warn" if sysid not in (None, rid) else "good",
+                    topics=topics, sysid=sysid, armed=armed)
     if not os.path.exists(dev):
-        hint = " On a Pi 5, /dev/ttyAMA0 needs dtoverlay=uart0-pi5 in /boot/firmware/config.txt." if dev == "/dev/ttyAMA0" else ""
+        hint = " On a Pi 5 it needs dtoverlay=uart0-pi5 in /boot/firmware/config.txt; Set up adds it." if dev in ("/dev/ttyAMA0", "/dev/castor-fc") else ""
         print(f"{dev} does not exist.{hint}")
         return done(f"no {dev}", "bad")
     if console_on(dev):
@@ -225,11 +356,18 @@ def main():
     saved = termios.tcgetattr(fd)
     c0 = counters(fd)
     print(f"Listening on {dev} read-only (opened O_RDONLY; nothing is sent).")
-    best, total = None, 0
+    best, total, dds = None, 0, None
     try:
-        for i, baud in enumerate(dict.fromkeys(([a.baud] if a.baud in SPEEDS else []) + list(BAUDS))):
-            lis, got, el = listen(fd, baud, a.seconds, 3.0 if i == 0 else 1.5)
+        for i, baud in enumerate(dict.fromkeys(([first] if first in SPEEDS else []) + list(BAUDS))):
+            lis, got, el, raw = listen(fd, baud, a.seconds, 3.0 if i == 0 else 1.5)
             total += got
+            pings = xrce_frames(b"".join(d for _, d in raw))
+            if pings and not lis.frames:
+                print(f"{baud} baud: {got} bytes in {el:.1f} s, {len(pings)} uXRCE-DDS messages with a good checksum. Received:")
+                for t, d in raw[:10]:
+                    print(f"  {t:5.2f} s  {d[:32].hex(' ')}{' ...' if len(d) > 32 else ''}")
+                dds = (baud, len(pings))
+                break
             if lis.frames:
                 print(f"{baud} baud: {got} bytes in {el:.1f} s, {lis.frames} MAVLink messages"
                       f" ({lis.frames / el:.0f}/s), {lis.lost} lost, {lis.bad} bad checksums")
@@ -250,12 +388,16 @@ def main():
         res["sent"] = sent
     else:
         print("UART counters: not available on this port (USB); the port was still opened read-only.")
+    if dds:
+        print("This is PX4's uXRCE-DDS client asking for an agent: the wire from the FC and the speed are right. "
+              "Data flows once the stack's agent answers (fc.enabled: true in robot.yaml).")
+        return done("DDS client heard (fc off in robot.yaml)", "good", baud=dds[0], pings=dds[1])
     if not best:
         if total == 0:
             print("The line is silent: the FC is off, not wired to this port, or its port sends nothing.")
             return done("silent (FC off or not wired?)", "off")
-        print("Bytes arrive but no MAVLink: another protocol on this port (uXRCE-DDS?) or another speed.")
-        return done("bytes but no MAVLink", "warn")
+        print("Bytes arrive but neither uXRCE-DDS nor MAVLink: another speed, or a bad wire.")
+        return done("bytes, but not DDS or MAVLink", "warn")
     baud, lis, got, el = best
     hb = lis.hb
     if not hb:

@@ -1,7 +1,9 @@
+import importlib.util
 import json
 import os
 import subprocess
 import threading
+from importlib.machinery import SourceFileLoader
 
 from swarmgcs import fleet
 
@@ -152,9 +154,7 @@ def test_team_keys(tmp_path):
 
 def test_fc_check_parser():
     """pi/fc-check's MAVLink framing, checksums, lost-message count and heartbeat decoding."""
-    import importlib.util
     import struct
-    from importlib.machinery import SourceFileLoader
     path = os.path.join(os.path.dirname(fleet.__file__), "pi", "fc-check")
     spec = importlib.util.spec_from_loader("fc_check", SourceFileLoader("fc_check", path))
     m = importlib.util.module_from_spec(spec)
@@ -177,6 +177,21 @@ def test_fc_check_parser():
     lis.feed(b"\xfd")
     assert (lis.frames, lis.bad, lis.lost) == (5, 1, 2) and lis.volt == 12.15
     assert lis.hb["sysid"] == 1 and lis.hb["autopilot"] == 12 and not lis.hb["base"] & 128 and m.mode(lis.hb) == "AUTO.LOITER"
+    # the ping a PX4 uXRCE-DDS client sends once per second until an agent answers (received from a real one)
+    ping = bytes.fromhex("7e010010008000000002010800000afffd02000000cf12")
+    assert m.xrce_frames(ping[5:] + ping + ping + ping[:9]) == [ping[5:21]] * 2
+    assert m.xrce_frames(ping[:-1] + b"\x13") == [] and m.xrce_frames(stream) == []
+    compile(m.DDS_READER, "DDS_READER", "exec")
+
+
+def test_fc_check_config(tmp_path):
+    spec = importlib.util.spec_from_loader("fc_check", SourceFileLoader("fc_check", os.path.join(os.path.dirname(fleet.__file__), "pi", "fc-check")))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    p = tmp_path / "robot.yaml"
+    p.write_text(fleet.robot_yaml(fleet.normalize({"name": "drone2", "role": "drone", "slot": 2}), "rpi5"))
+    assert m.robot_fc(str(p)) == (False, "/dev/castor-fc", 921600, 2)
+    assert "  device: /dev/ttyAMA0\n" in fleet.robot_yaml(fleet.normalize({"name": "payload", "role": "payload", "slot": 4}), "rpi4")
 
 
 def test_setup_fields():

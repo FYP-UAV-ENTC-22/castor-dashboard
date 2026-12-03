@@ -400,6 +400,8 @@ def robot_yaml(h, hw):
     idx = h.get("team_index", 0 if payload else slot - 1)
     fc = "true" if h.get("fc") else "false"
     role = "payload" if payload else "drone"
+    # the name Set up gives the UART on GPIO 14/15 of a Pi 5 drone (its --uart condition)
+    dev = "/dev/castor-fc" if h.get("role", "drone") == "drone" and hw == "rpi5" else "/dev/ttyAMA0"
     return f"""# /etc/castor/robot.yaml: who this host is, written by the CASTOR dashboard's "Set up".
 # Every CASTOR container mounts it read-only. `castor-config check` (in any CASTOR
 # container) validates it; unknown keys are errors.
@@ -419,7 +421,7 @@ ros:
 fc:
   enabled: {fc}         # true once the FC link is wanted
   transport: serial
-  device: /dev/ttyAMA0
+  device: {dev}
   baud: 921600
   udp_port: 8888
   px4_namespace: ""
@@ -725,7 +727,7 @@ class Fleet:
 
     def set_hosts(self, hosts, gone):
         try:
-            save_inventory(hosts)
+            save_inventory(hosts, INVENTORY)
         except OSError as e:
             self.set_deploy(f"Could not save fleet.json: {e.strerror}", "bad")
         with self.lock:
