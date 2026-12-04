@@ -208,6 +208,12 @@ class Bridge(QObject):
             self._ctrl = v
             self.ctrlChanged.emit()
 
+    @Slot(int, bool)
+    def setRaptor(self, num, on):
+        """Control page: drone num's RAPTOR switch. Goes out over LoRa after the next status frame."""
+        self.lora.set_raptor(num, on)
+        self.refreshCtrl()
+
     # ---- feed
     def recv(self):
         try:

@@ -8,14 +8,21 @@ text line; this module finds that receiver, reads it in a thread and decodes the
 Receiver lines:  "ALIVE castor-lora-ground rx=.. crc=.. tx=.."  every 2 s (how the port is found)
                  "PKT <rssi dBm> <snr dB> <hex>"                 every packet with a good CRC
 
-Status frame v1, little endian (payload ESP: main/lora_link.cpp):
-  0 u8 0xCA, 1 u8 version 1, 2 u16 seq, 4 u8 flags, 5 u8 n,
+Status frame, little endian (payload ESP: main/lora_link.cpp), v1 and v2:
+  0 u8 0xCA, 1 u8 version, 2 u16 seq, 4 u8 flags, 5 u8 n,
   flags: bit0 poses going out, bit1 ESP time real (laptop/GPS), bit2 flight controller heard,
          bit3 test pose instead of the FC, bit4 stream switched on, bit5 FC armed, bit6 time from GPS
-  then n x 12 bytes: u8 drone number, u8 flags (bit0 on castor-wifi, bit1 stream session open,
-  bit2 drone's report fresh, bit3 delay valid), i8 Wi-Fi RSSI [dBm], u8 poses in the last second,
-  u16 delay median, u16 p99, u16 max [0.1 ms, 0xFFFF none], u16 time since the newest pose [ms].
-Nothing is sent to the payload yet (stream on/off comes later, as "TX <hex>" to the receiver).
+  v2 only: 6 u8 RAPTOR switches the ESP passes on (bit 0 = drone 1), 7 u8 bit0 our switch frames are
+         fresh at the ESP, 8 u8 sequence number of the last switch frame it heard
+  then n drones, 12 bytes (v1) / 16 bytes (v2): u8 drone number, u8 flags (bit0 on castor-wifi,
+  bit1 stream session open, bit2 drone's report fresh, bit3 delay valid, bit4 RAPTOR report fresh),
+  i8 Wi-Fi RSSI [dBm], u8 poses in the last second, u16 delay median, u16 p99, u16 max [0.1 ms,
+  0xFFFF none], u16 time since the newest pose [ms]; v2: u8 RAPTOR state, u8 reason, u8 laps, u8 0.
+
+RAPTOR switch: right after every status frame (when the payload ESP is listening) this side sends
+"TX CB01<seq><mask>" to the receiver: every drone's switch (bit 0 = drone 1), always, also when all
+are off, so the drones see the switch go off. The ESP passes it on to the drones (/team/raptor), where
+castor-main's raptor8 flies the 8. The switches start off every time the app starts.
 """
 
 import struct
@@ -25,7 +32,8 @@ import time
 import serial
 from serial.tools import list_ports
 
-MAGIC, VERSION = 0xCA, 1
+MAGIC, VERSIONS = 0xCA, (1, 2)
+SWITCH_MAGIC = 0xCB
 ESPRESSIF = 0x303A
 ALIVE = "ALIVE castor-lora-ground"
 STALE = 5.0             # s without a frame: the payload is not heard
@@ -35,23 +43,72 @@ P99_WARN, MAX_WARN = 20.0, 100.0    # ms
 
 
 def decode(data: bytes):
-    """A status frame as a dict, or None if it is not one."""
-    if len(data) < 6 or data[0] != MAGIC or data[1] != VERSION:
+    """A status frame (v1 or v2) as a dict, or None if it is not one."""
+    if len(data) < 6 or data[0] != MAGIC or data[1] not in VERSIONS:
         return None
+    v2 = data[1] == 2
     seq, flags, n = struct.unpack_from("<HBB", data, 2)
-    if len(data) < 6 + 12 * n:
+    head, size = (9, 16) if v2 else (6, 12)
+    if len(data) < head + size * n:
         return None
     drones = []
     for i in range(n):
-        num, f, rssi, rate, p50, p99, mx, since = struct.unpack_from("<BBbBHHHH", data, 6 + 12 * i)
+        o = head + size * i
+        num, f, rssi, rate, p50, p99, mx, since = struct.unpack_from("<BBbBHHHH", data, o)
         ms = lambda v: None if v == 0xFFFF else v / 10
-        drones.append({"num": num, "wifi": bool(f & 1), "session": bool(f & 2), "report": bool(f & 4),
-                       "rssi": rssi if f & 1 else None, "rate": rate if f & 4 else None,
-                       "p50": ms(p50) if f & 8 else None, "p99": ms(p99) if f & 8 else None,
-                       "max": ms(mx) if f & 8 else None, "since": None if since == 0xFFFF else since})
-    return {"seq": seq, "stream": bool(flags & 1), "time_real": bool(flags & 2), "fc": bool(flags & 4),
-            "test": bool(flags & 8), "enabled": bool(flags & 16), "armed": bool(flags & 32), "gps_time": bool(flags & 64),
-            "drones": drones}
+        d = {"num": num, "wifi": bool(f & 1), "session": bool(f & 2), "report": bool(f & 4),
+             "rssi": rssi if f & 1 else None, "rate": rate if f & 4 else None,
+             "p50": ms(p50) if f & 8 else None, "p99": ms(p99) if f & 8 else None,
+             "max": ms(mx) if f & 8 else None, "since": None if since == 0xFFFF else since, "raptor": None}
+        if v2 and f & 16:
+            st, why, laps = struct.unpack_from("<BBB", data, o + 12)
+            d["raptor"] = {"state": st, "reason": why, "laps": laps}
+        drones.append(d)
+    out = {"seq": seq, "stream": bool(flags & 1), "time_real": bool(flags & 2), "fc": bool(flags & 4),
+           "test": bool(flags & 8), "enabled": bool(flags & 16), "armed": bool(flags & 32), "gps_time": bool(flags & 64),
+           "drones": drones, "version": data[1], "switch_mask": None, "switch_fresh": False, "switch_seq": None}
+    if v2:
+        out.update(switch_mask=data[6], switch_fresh=bool(data[7] & 1), switch_seq=data[8])
+    return out
+
+
+def switch_frame(seq, on):
+    """The RAPTOR switch frame for the drones numbered in `on`."""
+    mask = 0
+    for n in on:
+        if 1 <= n <= 8:
+            mask |= 1 << (n - 1)
+    return bytes([SWITCH_MAGIC, 1, seq & 0xFF, mask])
+
+
+# castor_interfaces/RaptorState
+R_OFF, R_REFUSED, R_ENGAGING, R_FLYING, R_RETURNING, R_LEAVING, R_ABORTED = range(7)
+R_STATES = ["Off", "Refused", "Engaging RAPTOR", "Flying the 8", "Returning to the centre", "Leaving RAPTOR", "Aborted"]
+R_REASONS = ["", "fc.control is off on the Pi", "no link to PX4", "no position from PX4", "not armed", "landed",
+             "too low (under 1.5 m)", "not in Position or Hold", "PX4 failsafe", "PX4 did not switch to RAPTOR",
+             "PX4 left RAPTOR", "lost the switch command", "PX4 took neither Position nor Hold"]
+
+
+def raptor_row(d, want, reaching):
+    """The RAPTOR column for one drone: (state colour, words). want: its switch here; reaching: our
+    switch frames are getting to the payload ESP."""
+    r = d.get("raptor")
+    if r is None:
+        return ("warn" if want else "off"), ("No RAPTOR report (older release?)" if want or d["wifi"] else "--")
+    st = r["state"]
+    text = R_STATES[st] if st < len(R_STATES) else f"State {st}"
+    why = R_REASONS[r["reason"]] if r["reason"] < len(R_REASONS) else f"reason {r['reason']}"
+    if r["reason"]:
+        text += ": " + why
+    if st in (R_FLYING, R_RETURNING):
+        text += f", lap {min(r['laps'], 254) + 1}"
+    if st in (R_REFUSED, R_ABORTED):
+        return "bad", text + " (switch off to clear)"
+    if st == R_OFF and want:
+        return "warn", "Switch on, waiting for the drone" if reaching else "Switch on, not reaching the payload"
+    if st in (R_ENGAGING, R_RETURNING, R_LEAVING):
+        return "warn", text
+    return ("good" if st == R_FLYING else "off"), text
 
 
 def stream_text(f):
@@ -115,6 +172,20 @@ class LoraLink(threading.Thread):
         self.quit = threading.Event()
         self.port, self.alive_t, self.frame, self.frame_t, self.rssi, self.snr = "", 0.0, None, 0.0, None, None
         self.ignored = set()            # (device, serial number) that did not answer as a receiver
+        self.raptor_on = set()          # drone numbers whose RAPTOR switch is on (never saved)
+        self.switch_seq = 0
+        self.switch_sent_t = 0.0
+
+    def set_raptor(self, num, on):
+        with self.lock:
+            (self.raptor_on.add if on else self.raptor_on.discard)(num)
+
+    def switch_line(self):
+        """The receiver command for the next switch frame (called right after a status frame)."""
+        with self.lock:
+            self.switch_seq = (self.switch_seq + 1) & 0xFF
+            self.switch_sent_t = time.time()
+            return "TX " + switch_frame(self.switch_seq, self.raptor_on).hex() + "\n"
 
     def stop(self):
         self.quit.set()
@@ -168,10 +239,14 @@ class LoraLink(threading.Thread):
                     with self.lock:
                         self.port = dev
                         self.alive_t = time.time()
-                        if kind == "pkt":
-                            f = decode(val[2])
-                            if f is not None:
-                                self.frame, self.frame_t, self.rssi, self.snr = f, time.time(), val[0], val[1]
+                        f = decode(val[2]) if kind == "pkt" else None
+                        if f is not None:
+                            self.frame, self.frame_t, self.rssi, self.snr = f, time.time(), val[0], val[1]
+                    if f is not None and f["version"] >= 2:
+                        try:            # answer at once: the payload listens until its next frame
+                            s.write(self.switch_line().encode())
+                        except (serial.SerialException, OSError):
+                            break
                 if not known and time.time() - opened > PROBE:
                     if self.port_of() in ("", "auto"):
                         self.ignored.add((dev, next((p.serial_number for p in list_ports.comports() if p.device == dev), None)))
@@ -206,7 +281,26 @@ class LoraLink(threading.Thread):
         if f and not heard:
             for r in rows:
                 r["state"] = "off"      # old values, shown greyed
+        with self.lock:
+            on, sent_seq = set(self.raptor_on), self.switch_seq
+        # our switch frames reach the ESP if it reports one of the last few we sent
+        reaching = bool(f and heard and f["switch_fresh"] and f["switch_seq"] is not None
+                        and (sent_seq - f["switch_seq"]) & 0xFF <= 3)
+        for r, d in zip(rows, f["drones"] if f else []):
+            r["raptorOn"] = d["num"] in on
+            r["raptorS"], r["raptor"] = raptor_row(d, d["num"] in on, reaching)
+            if f and not heard:
+                r["raptorS"] = "off"
+        if not f or not heard:
+            rap = "Payload not heard: switches cannot reach the drones"
+        elif f["version"] < 2:
+            rap = "The payload ESP's firmware is too old for the RAPTOR switch"
+        elif not reaching:
+            rap = "Switch frames are not reaching the payload yet"
+        else:
+            rap = ""
         return {"state": state, "text": text, "port": port.replace("/dev/", "") if rx else "",
+                "raptorNote": rap, "raptorReady": bool(f and heard and f["version"] >= 2),
                 "age": "" if age is None else (f"{age:.1f} s ago" if age < 60 else f"{age / 60:.0f} min ago"),
                 "signal": "" if rssi is None else f"{rssi:.0f} dBm, SNR {snr:.1f} dB",
                 "stream": st,
