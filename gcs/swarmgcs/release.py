@@ -216,21 +216,6 @@ def service_images(compose):
     return found
 
 
-def needs(compose, role):
-    """The services a Pi of this role runs: the payload only those without a compose profile."""
-    out, svc = set(), None
-    for line in compose.partition("\nservices:")[2].splitlines():
-        if re.match(r"^\S", line):
-            break
-        m = re.match(r"^  ([A-Za-z0-9_.-]+):\s*$", line)
-        if m:
-            svc = m.group(1)
-            out.add(svc)
-        elif svc and role == "payload" and re.match(r"^    profiles:", line):
-            out.discard(svc)
-    return out
-
-
 def images_override(meta, services):
     """The compose override naming every image by digest."""
     out = [f"# CASTOR release {meta['id']} (castor-main {meta['rev'][:12]}): every image by digest.",

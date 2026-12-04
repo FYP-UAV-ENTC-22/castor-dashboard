@@ -24,8 +24,8 @@ Rectangle {
         Field { id: name; placeholderText: "drone4"; onAccepted: f.save() }
         Label_ { text: "The Pi's host name. The other fields follow from it when left empty."; color: T.faint; font.pixelSize: T.small }
         Label_ { text: "Role"; color: T.dim }
-        Combo { id: role; model: [{ text: "Drone", value: "drone" }, { text: "Payload", value: "payload" }, { text: "Test Pi", value: "test" }] }
-        Label_ { text: "The payload runs vehicle, system and the zenoh bridge; the others run all components."; color: T.faint; font.pixelSize: T.small }
+        Combo { id: role; model: [{ text: "Drone", value: "drone" }, { text: "Test Pi", value: "test" }] }
+        Label_ { text: "Both run all components. A test Pi belongs to no drone on the Fly page."; color: T.faint; font.pixelSize: T.small }
         Label_ { text: "Number"; color: T.dim }
         Field { id: slot; onAccepted: f.save() }
         Label_ { text: "The flight controller's MAV_SYS_ID. 1 to 4 have the colours of the Fly page."; color: T.faint; font.pixelSize: T.small }

@@ -129,8 +129,8 @@ def test_repack(tmp_path):
 
 
 def test_make_refuses_unknown_image(tmp_path):
-    compose = COMPOSE.replace("  system:\n", "  payload-fc:\n    image: ghcr.io/fyp-uav-entc-22/castor-payload:main\n\n  system:\n")
-    with pytest.raises(ValueError, match="castor-payload"):
+    compose = COMPOSE.replace("  system:\n", "  other:\n    image: ghcr.io/fyp-uav-entc-22/castor-other:main\n\n  system:\n")
+    with pytest.raises(ValueError, match="castor-other"):
         release.make("986c805f606973b5", reg=FakeRegistry(), out=str(tmp_path), compose=compose)
 
 

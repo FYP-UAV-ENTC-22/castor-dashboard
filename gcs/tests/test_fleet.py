@@ -77,9 +77,9 @@ def test_ssh_errors():
 def test_inventory(tmp_path):
     p = tmp_path / "fleet" / "fleet.json"
     hosts = fleet.inventory(str(p))
-    assert [h["name"] for h in hosts] == ["drone1", "drone2", "drone3", "payload"] and p.exists()
+    assert [h["name"] for h in hosts] == ["drone1", "drone2", "drone3"] and p.exists()
     assert hosts[1]["host"] == "drone2.local" and hosts[1]["user"] == "drone2" and hosts[1]["title"] == "Drone 2"
-    assert hosts[3]["title"] == "Payload" and hosts[3]["slot"] == 4 and hosts[3]["role"] == "payload"
+    assert fleet.check_host({"name": "payload", "role": "payload", "slot": "4"}, hosts)[1] == "Role: drone, test"      # an ESP32, not a Pi
     p.write_text(json.dumps({"hosts": [{"name": "raspberrypi", "user": "endeavor360", "role": "test"}]}))
     h = fleet.inventory(str(p))[0]
     assert h["host"] == "raspberrypi.local" and h["user"] == "endeavor360" and h["title"] == "Raspberrypi"
@@ -191,7 +191,7 @@ def test_fc_check_config(tmp_path):
     p = tmp_path / "robot.yaml"
     p.write_text(fleet.robot_yaml(fleet.normalize({"name": "drone2", "role": "drone", "slot": 2}), "rpi5"))
     assert m.robot_fc(str(p)) == (False, "/dev/castor-fc", 921600, 2)
-    assert "  device: /dev/ttyAMA0\n" in fleet.robot_yaml(fleet.normalize({"name": "payload", "role": "payload", "slot": 4}), "rpi4")
+    assert "  device: /dev/ttyAMA0\n" in fleet.robot_yaml(fleet.normalize({"name": "raspberrypi", "role": "test", "slot": 5}), "rpi4")
 
 
 def test_setup_fields():
@@ -200,9 +200,6 @@ def test_setup_fields():
     hosts = {h["name"]: h for h in map(fleet.normalize, fleet.DEFAULT)}
     y = fleet.robot_yaml(hosts["drone2"], "rpi5")
     for line in ("  id: 2 ", "  namespace: drone2\n", "  hardware: rpi5\n", "  size: 3 ", "  index: 1 ", "  enabled: false ", "  role: drone\n"):
-        assert line in y, line
-    y = fleet.robot_yaml(hosts["payload"], "rpi4")
-    for line in ("  id: 4 ", "  namespace: payload\n", "  size: 1 ", "  index: 0 ", "  role: payload\n"):
         assert line in y, line
     assert "  enabled: true " in fleet.robot_yaml(dict(hosts["drone1"], fc=True), "rpi5")
     d = fleet.parse_probe(PROBE_OUT + "model=Raspberry Pi 5 Model B Rev 1.1\nready=1\nupdate=ok 986c805f6069 1796165100 deploy\n"
@@ -288,14 +285,13 @@ def test_image_names():
 
 
 def test_what_a_pi_lacks(tmp_path, monkeypatch):
-    """Images come through this laptop only for a Pi that lacks one it runs; the payload runs no policy."""
-    f = bare(tmp_path, monkeypatch, [{"name": "drone1", "slot": 1}, {"name": "payload", "slot": 4, "role": "payload"}])
+    """Images come through this laptop only for a Pi that lacks one; also those in the compose profile of older releases."""
+    f = bare(tmp_path, monkeypatch, [{"name": "drone1", "slot": 1}])
     compose = "name: castor\nservices:\n" + "".join(
         f"  {c}:\n" + ("    profiles: [drone]\n" if c in ("localization", "planning") else "") + f"    image: x/castor-{c}:main\n" for c in fleet.release.COMPONENTS)
     meta = {"digests": {f"castor-{c}": D[c] for c in fleet.release.COMPONENTS}}
     f.cards["drone1"] = {"images": {}, "containers": [{"image": f"x/castor-{c}@{D[c]}"} for c in ("vehicle", "system")]}
-    f.cards["payload"] = dict(f.cards["drone1"])
-    assert f.lacks(f.hosts[0], meta, compose) == {f"castor-{c}": D[c] for c in ("localization", "planning")} and f.lacks(f.hosts[1], meta, compose) == {}
+    assert f.lacks(f.hosts[0], meta, compose) == {f"castor-{c}": D[c] for c in ("localization", "planning")}
     f.cards["drone1"]["images"] = {c: [{"digest": D[c]}] for c in ("localization", "planning")}
     assert f.lacks(f.hosts[0], meta, compose) == {}
 
@@ -375,7 +371,7 @@ def test_list_of_pis(tmp_path):
     hosts = fleet.inventory(str(tmp_path / "fleet.json"))
     form = lambda **k: dict({"name": "drone4", "role": "drone", "slot": "5", "host": "", "user": "", "title": ""}, **k)
     bad = lambda f, old="": fleet.check_host(f, hosts, old)[1]
-    assert "Name" in bad(form(name="Drone 4")) and "already" in bad(form(name="drone1")) and "taken" in bad(form(slot="4")) and "Number" in bad(form(slot="0"))
+    assert "Name" in bad(form(name="Drone 4")) and "already" in bad(form(name="drone1")) and "taken" in bad(form(slot="3")) and "payload" in bad(form(slot="4")) and "Number" in bad(form(slot="0"))
     assert "Address" in bad(form(host="-oProxyCommand=x")) and "User" in bad(form(user="-l")) and "Role" in bad(form(role="x"))
     h, problem = fleet.check_host(form(), hosts)
     assert not problem and (h["host"], h["user"], h["title"], h["slot"]) == ("drone4.local", "drone4", "Drone 4", 5)
