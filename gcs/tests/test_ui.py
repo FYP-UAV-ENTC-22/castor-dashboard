@@ -39,6 +39,7 @@ def test_faults_through_ui(tmp_path, monkeypatch):
         g.connectAll()
         until(lambda: D(1)["gps"] == "RTK Fixed" and D(2)["gps"] == "RTK Float" and D(3)["bat"].startswith("15.15") and g.top["rtcm"]["state"] == "good")
         until(lambda: v('Drones 1, 2 and 3, connected')); assert D(4)["link"] == "No link" and D(1)["armed"] == "Armed" and "to D" in D(1)["near"] and not said("stopped")
+        assert D(1)["arms"] == "1" and D(1)["flightS"] == "warn" and D(2)["flight"] == "--"   # sim drone 1 is armed
         r.fix[1] = 3; r.batt[2] = 13.2
         until(lambda: said("RTK lost") and said("battery 13.2") and D(2)["batS"] == "bad" and D(1)["gps"] == "3D")
         r.fix[1] = 6; until(lambda: said("RTK restored")); until(lambda: v("battery critical"), 14)
@@ -56,6 +57,7 @@ def test_faults_through_ui(tmp_path, monkeypatch):
             e.rootObjects()[0].setProperty("page", pg); app.processEvents()
         g.mark("takeoff"); until(lambda: said("Mark: takeoff"))
         g.connectAll(); until(lambda: g.top["base"]["state"] == "off" and g.top["radio"]["state"] == "off")
+        assert D(1)["flight"] == "--" and D(1)["arms"] == "--"           # Disconnect clears the flight times
         p.terminate(); until(lambda: said("Link process stopped"))
         print(Mute.said)
     finally:

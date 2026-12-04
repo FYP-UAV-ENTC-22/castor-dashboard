@@ -139,9 +139,9 @@ def fake_receiver():
     return m, os.ttyname(s)
 
 
-def test_reader_states():
+def test_reader_states(tmp_path):
     m, path = fake_receiver()
-    link = lora.LoraLink(lambda: path)
+    link = lora.LoraLink(lambda: path, lambda: str(tmp_path / "logs"))
     assert link.view(NAMES)["state"] == "off"
     link.start()
     try:
@@ -171,6 +171,14 @@ def test_reader_states():
         assert w["drones"][0]["state"] == "off" and w["drones"][0]["link"] == "No poses: waiting for the flight controller's position (GPS)"
         stale = link.view(NAMES, now=link.frame_t + 6)
         assert stale["state"] in ("bad", "off") and all(r["state"] == "off" for r in stale["drones"])
+        # every frame logged, one line per drone
+        assert stale["log"].startswith(str(tmp_path / "logs" / "payload_link_"))
+        lines = open(stale["log"]).read().splitlines()
+        assert lines[0] == lora.LoraLink.LOG_COLS and len(lines) == 1 + 3 * 2
+        row = dict(zip(lines[0].split(","), lines[1].split(",")))
+        assert (row["drone"], row["poses_hz"], row["delay_p50_ms"], row["delay_p99_ms"], row["delay_max_ms"], row["lora_rssi_dbm"]) == \
+            ("1", "71", "1.6", "9.5", "27.7", "-63.0")
+        assert dict(zip(lines[0].split(","), lines[3].split(",")))["delay_p99_ms"] == ""      # drone 3: none
     finally:
         link.stop(); link.join(3); os.close(m)
 
