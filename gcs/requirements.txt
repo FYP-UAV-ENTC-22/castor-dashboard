@@ -3,4 +3,5 @@ pyte==0.8.2
 pymavlink==2.4.50
 pyserial==3.5
 PySide6_Essentials==6.12.0
+python-xlib==0.33
 pytest==9.2.0

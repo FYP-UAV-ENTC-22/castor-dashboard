@@ -50,7 +50,7 @@ def test_faults_through_ui(tmp_path, monkeypatch):
         assert g.saveCfg({"base_port": "70000"}) and g.saveCfg({"batt_warn": "x"}) and g.saveCfg({"link_warn": "9"})
         assert g.saveCfg({"batt_warn": "14.6", "names": ["A", "B", "C", "E"]}) == "" and D(1)["name"] == "A"
         assert json.load(open(cfgp))["batt_warn"] == 14.6 and os.stat(cfgp).st_mode & 0o777 == 0o600
-        assert g.top["qgc"] == "Not connected" and g.saveCfg({"qgc": 3}) and g.saveCfg({"qgc": 2}) == "" and json.load(open(cfgp))["qgc"] == 2
+        assert g.top["qgc"] == "Not connected" and g.saveCfg({"qgc": 4}) and g.saveCfg({"qgc": 2}) == "" and json.load(open(cfgp))["qgc"] == 2
         g.sendId(1107, False); until(lambda: any(x["id"] == 1107 and not x["sent"] for x in g.rtcmRows))
         for pg in (1, 2, 0):
             e.rootObjects()[0].setProperty("page", pg); app.processEvents()

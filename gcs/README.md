@@ -1,11 +1,11 @@
 # Ground station
 
-Sends RTCM corrections from an Emlid Reach RS+ through the base radio and shows all drones in one window. The window has no arm, mode or parameter commands. QGroundControl may ask the drones and change their parameters through it, if Setup allows it. Closing it stops the corrections.
+Sends RTCM corrections from an Emlid Reach RS+ through the base radio and shows all drones in one window. The window has no arm, mode or parameter commands. QGroundControl may ask the drones, change their parameters and calibrate them through it, if Setup allows it. Closing it stops the corrections.
 
     ./setup.sh        once, needs internet
     ./swarm-gcs
 
-1. Close QGroundControl, it holds the radio port.
+1. Close any QGroundControl of your own, it holds the radio port.
 2. Join the Reach Wi-Fi. The default base address is 192.168.42.1:9028 (plain TCP server).
 3. Plug in the base radio and press Connect.
 
@@ -30,6 +30,8 @@ Spoken offline by Piper in a separate process. Setup > Voice selects how much is
 | `swarmgcs/release.py`, `swarmgcs/store.py` | Releases from GHCR, their images on this laptop and the registry the Pis copy them from |
 | `swarmgcs/net.py`, `swarmgcs/via.py` | Network interfaces, and connections through the chosen one |
 | `swarmgcs/term.py` | SSH terminals |
+| `swarmgcs/vnc.py` | A Pi's desktop: the VNC client; `swarmgcs/pi/desktop` is its other end |
+| `swarmgcs/qgcwin.py` | QGroundControl's window inside this one. Without Docker: `CASTOR_QGC` names the `AppRun` of an unpacked AppImage |
 | `swarmgcs/pi/` | What runs on a Pi |
 
 The link runs in its own process, so a slow window cannot delay corrections. Packets are sent as MAVLink 1 because the radio firmware frames only that.

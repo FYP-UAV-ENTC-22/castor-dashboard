@@ -4,7 +4,7 @@ The CASTOR ground station, checked out by [castor-main](https://github.com/FYP-U
 
 | Folder | Contents |
 |---|---|
-| `gcs/` | Ground station application; `gcs/swarmgcs/pi/` holds what it installs on or runs on a Pi (`setup`, `castor-update`, `castor-stack.service`, `fc-check`) |
+| `gcs/` | Ground station application; `gcs/swarmgcs/pi/` holds what it installs on or runs on a Pi (`setup`, `castor-update`, `castor-stack.service`, `fc-check`, `desktop`) |
 | `fleet/` | What the team shares about the Pis: `fleet.json` (the list), `team_keys` and `known_hosts` (public keys only). The window writes these files |
 | `docker/` | The dashboard image (`Dockerfile`, `entrypoint.sh`); `robot.ground-station.yaml`, the ground station's own CASTOR identity |
 | `scripts/` | `run_dashboard.sh` (pull and start the image), `build_image.sh` |
@@ -31,7 +31,7 @@ The container runs as you. Two folders are writable, both mounted at the same pa
 | Folder | Holds |
 |---|---|
 | `fleet/` in this checkout, tracked by git | `fleet.json`, `team_keys`, `known_hosts`. A change in the window shows in `git status`: commit it to share it |
-| `~/.castor/` (`CASTOR_STATE_DIR`), this laptop only | `dashboard/` (settings, telemetry logs, voice cache, the drones' parameters), `releases/` (lists), `images/` (the images of downloaded releases), `fleet/ssh/` (this laptop's private key), `fleet/logs/` |
+| `~/.castor/` (`CASTOR_STATE_DIR`), this laptop only | `dashboard/` (settings, telemetry logs, voice cache, the drones' parameters), `releases/` (lists), `images/` (the images of downloaded releases), `qgc/` (QGroundControl's settings, logs and maps), `fleet/ssh/` (this laptop's private key), `fleet/logs/` |
 
 This repository is public: never put a password or a private key in `fleet/`.
 
@@ -96,6 +96,14 @@ block in each answering Pi's `~/.ssh/authorized_keys` and leaves every other lin
 without one the dashboard starts from the keys it finds on the Pis, so a new laptop
 never wipes the others'. Each card's "Team keys" row says whether that Pi is up to date.
 
+**Restart and shut down** a Pi from its card ("This Pi") or with the buttons in its own
+view; both ask once more. The card says when the Pi is back, or that it is gone. A Pi that
+was shut down starts again only by hand: its button (Pi 5), or power off and on. Both are
+refused while that drone's telemetry says armed, while the Pi's update gate says no, and
+during a deploy. If the Pi's `sudo` wants a password, the card asks for it once and writes
+a rule (`/etc/sudoers.d/zz-castor-power`) that lets the Pi's user run these two commands,
+and nothing else, without it. Set up writes the same rule.
+
 **FC check** (on each card) shows what the Pi receives from its flight controller; the
 received data is in the log view as `fc` lines. It only listens
 (`gcs/swarmgcs/pi/fc-check`), in one of two ways:
@@ -120,13 +128,16 @@ Pi user's password, which goes to `sudo` and is not stored) runs
 the docker and dialout groups, `/etc/castor/robot.yaml` written from the naming
 convention (drone N: id N, namespace `droneN`, team slot N-1; the payload: role
 `payload`; the FC link off), `stack.env`, `/var/lib/castor/{models,releases}` and
-`castor-stack.service`, which starts the deployed release at boot and never pulls. On
+`castor-stack.service`, which starts the deployed release at boot and never pulls. It also
+writes the rule for Restart and Shut down, and installs a VNC server for the Desktop page
+if the Pi has a desktop but none (needs internet once). On
 a Pi 5 drone it also enables UART0 on GPIO 14/15 (the FC's TELEM port) in
 `/boot/firmware/config.txt` if no uart0 overlay is there (a dated backup stays; the
 card then asks for a reboot), and names that UART `/dev/castor-fc` by its hardware
 address, whatever its `ttyAMA` number; robot.yaml uses that name. An existing robot.yaml is kept unless you
 choose to replace it (a dated backup stays). `fleet.json` may set `id`, `namespace`,
-`team_size`, `team_index`, `hardware` and `fc` per Pi. Set up is safe to run again.
+`team_size`, `team_index`, `hardware` and `fc` per Pi. Set up is safe to run again:
+"Set up again" in the Pi's own view.
 
 **Versions.** Each component has its own three-number version, set by hand in
 castor-main's `components/<c>/VERSION`: 1.0.1 to 1.0.2 is a bug fix, 1.0.1 to 1.1.0 a
@@ -192,28 +203,57 @@ Closing a terminal ends what runs in it; use `tmux` on the Pi for work that must
 Deploys and logs have their own connection and are not affected. When a connection ends,
 Enter connects again. Nothing typed or shown is written to a log.
 
-## QGroundControl for every drone
+## Desktop page
 
-QGroundControl on the same laptop shows all drones at once through the dashboard's one
-base radio. Start it next to the dashboard: it finds them by itself on UDP port 14550.
-Do not connect it to the radio, the dashboard holds that port.
+A Pi's desktop inside the window, with mouse and keys. Open it here or from a Pi's card; one
+Pi at a time. It needs somebody logged in to a desktop on the Pi (automatic login is
+enough, no monitor):
 
-**What it may send** is chosen in Setup, Program:
+| Desktop on the Pi | Needs |
+|---|---|
+| Raspberry Pi OS (labwc, wayfire) | `wayvnc`, which it brings along |
+| Ubuntu (GNOME) | `x11vnc`, and `WaylandEnable=false` in `/etc/gdm3/custom.conf`: GNOME on Wayland cannot be shown |
+
+The picture comes over SSH, with the same key and host key check as the rest. The dashboard
+starts a VNC server on the Pi for as long as you look; it listens on a socket only that user
+can open, so the Pi opens no port and no VNC password is needed. A Pi without a monitor takes
+the size of the window, and gets its own back when you close it.
+
+**It shares the Wi-Fi with the drones**, so it holds back. "At most" sets the limit, 1 Mbit/s
+counts while a drone is armed, and nothing is sent while another page is shown. "Exact" is
+the smaller and sharper one for windows and text, "JPEG" for photos and video. "Looking only"
+keeps your mouse and keys to yourself.
+
+## QGC page: QGroundControl for every drone
+
+QGroundControl itself, in the window. It starts when you open its page, shows all drones
+at once through the dashboard's one base radio, and ends with the dashboard. The image holds
+its released program, unchanged ([source and licence](https://github.com/mavlink/qgroundcontrol/tree/v5.1.5)).
+It needs an X11 screen; on Wayland, start your own QGroundControl next to the dashboard: it
+finds the drones by itself on UDP port 14550. Do not run both, and do not connect either to
+the radio: the dashboard holds that port, and the one in the window does not look for radios.
+
+A flight controller on this laptop's USB is another matter: QGroundControl connects to it
+directly, with all it can do, arming included. The table below is only about the radio.
+
+**What it may send by radio** is chosen at the top of its page, or in Setup:
 
 | Setting | QGroundControl can |
 |---|---|
 | Nothing (default) | Look: the telemetry is copied to it, nothing goes back |
 | Questions | Also show the parameters, missions, geofences and rally points of every drone |
 | Questions and parameters | Also change parameters, on a drone that is disarmed and in contact |
+| Also calibration and restart | Also calibrate the sensors and the remote control, and restart the flight controller, on a drone that is disarmed and in contact |
 
 Everything else is refused, whatever the setting: arming, flight modes, take-off, go to,
-changing missions, calibration, motor tests, restarts, files. QGroundControl shows that the
+changing missions, motor tests, calibrating the motor controllers, files. The calibration is made for PX4:
+on a flight controller with ArduCopter some kinds need commands that are refused. QGroundControl shows that the
 command was denied, and the Fly page's messages say what it tried. Every change of a
 parameter is in the messages and in the telemetry log.
 
 **Parameters** are loaded by the dashboard, not by QGroundControl, which would fill the
 radio and stop the telemetry. The dashboard asks every drone for a few at a time, beside
-its telemetry, the first time QGroundControl wants them. That takes minutes; Setup shows how
+its telemetry, the first time QGroundControl wants them. That takes minutes; its page shows how
 far it is. The copy stays in `~/.castor/dashboard/params/`, and after that one question per
 drone tells whether it is still right. If QGroundControl gave up waiting during the first
 load, press Refresh in its parameter tools once the load is done.

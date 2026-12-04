@@ -20,10 +20,14 @@
 #   6. installs castor-stack.service (enabled: starts the current release at boot, never
 #      pulls) and links /usr/local/bin/castor-update to the current release's script;
 #      removes the old checkout-based castor-update unit if present
-#   7. with --uart: the uart0 overlay (a dated backup of config.txt; applies after a reboot) and
+#   7. installs /etc/sudoers.d/zz-castor-power: NAME may restart the Pi and shut it down without a
+#      password (two commands, nothing else)
+#   8. on a desktop without a VNC server the dashboard can use: installs one (wayvnc or x11vnc), if
+#      there is internet. It is not started: the dashboard starts it while somebody looks
+#   9. with --uart: the uart0 overlay (a dated backup of config.txt; applies after a reboot) and
 #      /dev/castor-fc, a udev name for that UART
 #
-# Only step 1 needs internet, and only if Docker is missing: images come from the
+# Only steps 1 and 8 need internet, and only if something is missing: images come from the
 # dashboard's laptop. It does not pull images, start the stack, reboot, or talk to the
 # flight controller.
 set -euo pipefail
@@ -39,7 +43,7 @@ while [ $# -gt 0 ]; do
         --dir) DIR="$2"; shift 2 ;;
         --replace-robot) REPLACE=1; shift ;;
         --uart) UART=1; shift ;;
-        -h|--help) sed -n '2,25p' "$0" | sed 's/^# \?//'; exit 0 ;;
+        -h|--help) sed -n '2,32p' "$0" | sed 's/^# \?//'; exit 0 ;;
         *) echo "setup: unknown option '$1'" >&2; exit 1 ;;
     esac
 done
@@ -140,6 +144,34 @@ systemctl daemon-reload
 systemctl enable castor-stack.service >/dev/null 2>&1
 echo "    castor-stack enabled (starts the current release at boot, never pulls)"
 [ -d /opt/castor/src ] && echo "    note: /opt/castor/src (the old castor-main checkout) is no longer used"
+
+if [ -f "$DIR/castor-power" ]; then
+    say "Restart and shut down"
+    if visudo -cqf "$DIR/castor-power"; then
+        install -m 0440 -o root -g root "$DIR/castor-power" /etc/sudoers.d/zz-castor-power
+        echo "    $USER_NAME may restart this Pi and shut it down without a password"
+    else
+        echo "warning: this sudo does not accept the rule; restarts will ask for the password" >&2
+    fi
+fi
+
+# A desktop: what the dashboard's Desktop page needs. Raspberry Pi OS brings wayvnc along.
+VNC=""
+if command -v labwc >/dev/null || command -v wayfire >/dev/null || command -v sway >/dev/null; then VNC=wayvnc
+elif command -v gnome-shell >/dev/null || command -v Xorg >/dev/null; then VNC=x11vnc; fi
+if [ -n "$VNC" ]; then
+    say "Desktop"
+    if command -v $VNC >/dev/null; then
+        echo "    $VNC is there"
+    elif { apt-get update -q && apt-get install -y -q --no-install-recommends $VNC; } >/dev/null 2>&1; then
+        echo "    installed $VNC (the dashboard starts it while somebody looks at the desktop)"
+    else
+        echo "    could not install $VNC (no internet?): the dashboard cannot show this Pi's desktop until it is there"
+    fi
+    if [ $VNC = x11vnc ] && [ -f /etc/gdm3/custom.conf ] && ! grep -qE '^[[:space:]]*WaylandEnable[[:space:]]*=[[:space:]]*false' /etc/gdm3/custom.conf; then
+        echo "    note: GNOME runs on Wayland here, which cannot be shown. Set WaylandEnable=false in /etc/gdm3/custom.conf and restart the Pi to change that"
+    fi
+fi
 
 if [ "$UART" -eq 1 ]; then
     say "FC serial port"

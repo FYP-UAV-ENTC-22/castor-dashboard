@@ -45,12 +45,12 @@ ApplicationWindow {
             Btn { anchors.verticalCenter: parent.verticalCenter; width: 100; primary: !w.t.anyOn; text: w.t.anyOn ? "Disconnect" : "Connect"; onClicked: gcs.connectAll() } } }
     Rectangle { id: rail; width: 76; height: parent.height; color: T.toolbar
         Column { y: 8; width: parent.width; spacing: 4
-            Repeater { model: [["fly", "Fly"], ["corr", "RTK"], ["setup", "Setup"], ["fleet", "Fleet"], ["term", "Terminal"]]
+            Repeater { model: [["fly", "Fly"], ["corr", "RTK"], ["setup", "Setup"], ["fleet", "Fleet"], ["term", "Terminal"], ["desk", "Desktop"], ["qgc", "QGC"]]
                 Rectangle { required property var modelData; required property int index; x: 8; width: 60; height: 54; radius: 4; color: w.page === index ? T.button : rm.containsMouse ? T.panel : "transparent"
                     Icon { anchors.horizontalCenter: parent.horizontalCenter; y: 8; width: 24; height: 24; name: modelData[0]; color: w.page === index ? T.text : T.dim }
                     Label_ { anchors.horizontalCenter: parent.horizontalCenter; y: 33; text: modelData[1]; font.pixelSize: T.small; color: w.page === index ? T.text : T.dim }
                     MouseArea { id: rm; anchors.fill: parent; hoverEnabled: true; onClicked: w.page = index } } } } }
     StackLayout { anchors { left: rail.right; right: parent.right; top: parent.top; bottom: parent.bottom } currentIndex: w.page
-        Fly {} Corrections {} Setup {} Fleet {} Terminal { id: term } }
-    Connections { target: gcs; function onTermShown(i) { w.page = 4; term.show(i) } }
+        Fly {} Corrections {} Setup {} Fleet {} Terminal { id: term } Desktop { id: desk } Qgc {} }
+    Connections { target: gcs; function onTermShown(i) { w.page = 4; term.show(i) } function onDeskShown() { w.page = desk.StackLayout.index } }
 }

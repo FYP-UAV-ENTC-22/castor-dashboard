@@ -431,6 +431,98 @@ def test_connect(monkeypatch, tmp_path):
     assert f.cards == {} and f.hosts == []
 
 
+def test_restart_script(tmp_path):
+    """On the Pi: the gate is asked first, sudo without a password, else with it and the rule for the next time."""
+    import time
+    gate, log, rules = tmp_path / "gate", tmp_path / "log", tmp_path / "sudoers.d"
+    rules.mkdir()
+    (tmp_path / "bin").mkdir()
+    # a sudo that wants the password "right", or a rule
+    (tmp_path / "bin" / "sudo").write_text(f"""#!/bin/sh
+if [ "$1" = -n ]; then shift; [ -f {rules}/zz-castor-power ] || {{ echo "sudo: a password is required" >&2; exit 1; }}
+else read pw; [ "$pw" = right ] || {{ echo "sudo: 1 incorrect password attempt" >&2; exit 1; }}; shift 3; fi
+exec "$@"
+""")
+    (tmp_path / "bin" / "systemctl").write_text(f"#!/bin/sh\necho $1 >> {log}\n")
+    (tmp_path / "bin" / "visudo").write_text("#!/bin/sh\nexit 0\n")
+    for f in (tmp_path / "bin").iterdir():
+        f.chmod(0o755)
+
+    def run(what, password=""):
+        s = fleet.power_script(what, "drone1", password).replace("/run/castor/update_gate", str(gate)).replace("/etc/sudoers.d", str(rules)).replace("/usr/bin/systemctl", "systemctl")
+        log.write_text("")
+        r = subprocess.run(["sh", "-c", s], input=password + "\n" if password else "", capture_output=True, text=True, env={"PATH": f"{tmp_path}/bin:{os.environ['PATH']}"})
+        return "power-ok" in r.stdout, log.read_text().split(), r.stdout + r.stderr
+    ok, did, out = run("reboot")
+    assert not ok and did == [] and "boot=" in out and "a password is required" in out
+    assert run("reboot", "wrong")[:2] == (False, []) and not list(rules.iterdir())
+    gate.write_text(f"deny {int(time.time())} FLYING")
+    ok, did, out = run("reboot", "right")
+    assert not ok and did == [] and "gate=deny" in out and not list(rules.iterdir())
+    gate.write_text(f"allow {int(time.time())} IDLE")
+    assert run("reboot", "right")[:2] == (True, ["reboot"])
+    assert [x.name for x in rules.iterdir()] == ["zz-castor-power"]
+    assert (rules / "zz-castor-power").read_text().splitlines()[1] == "drone1 ALL=(root) NOPASSWD: systemctl reboot, systemctl poweroff"
+    assert run("poweroff")[:2] == (True, ["poweroff"])                          # no password any more
+    gate.write_text(f"deny {int(time.time())} FLYING")
+    assert run("poweroff")[:2] == (False, [])
+    gate.write_text(f"deny {int(time.time()) - 60} FLYING")                     # old: the stack is not running
+    assert run("poweroff")[:2] == (True, ["poweroff"])
+
+
+def test_restart_and_shut_down(monkeypatch, tmp_path):
+    """What the card says, and that a Pi is followed until it is back, or gone."""
+    for k in ("INVENTORY", "TEAM", "LOGS", "KEY"):
+        monkeypatch.setattr(fleet, k, str(tmp_path / k.lower()))
+    h = fleet.normalize({"name": "drone1", "slot": 1})
+    f = fleet.Fleet(None, [h])
+    f.cards["drone1"] = dict(h, ms=12)
+    f.stop.wait = lambda t=0: False                     # no waiting between the looks
+    answers, ran, probed = [], [], []
+    f.connect = probed.append
+
+    class R:
+        def __init__(self, out="", err="", code=0):
+            self.stdout, self.stderr, self.returncode = out, err, code
+
+    def run(cmd, **k):
+        if "-O" in cmd:
+            return R()
+        ran.append((cmd[-1], k.get("input")))
+        return answers.pop(0)
+    monkeypatch.setattr(fleet.subprocess, "run", run)
+    note = lambda: (f.cards["drone1"].get("note"), f.cards["drone1"].get("noteState"))
+    # refused by the gate, and while the Pi is not there
+    answers[:] = [R("gate=deny 1 FLYING\n", code=9)]
+    f.power("drone1", "reboot")
+    assert note() == ("No restart: the update gate says the drone may be armed or flying", "bad") and "drone1" not in f.down
+    # the password is asked for, a wrong one again, and the question can be taken back
+    answers[:] = [R("boot=a\n", "sudo: a password is required\n", 1), R("boot=a\n", "sudo: 1 incorrect password attempt\n", 1)]
+    f.power("drone1", "reboot")
+    assert f.asks == {"drone1": "reboot"} and f.cards["drone1"]["powerAsk"] == "reboot"
+    f.power("drone1", "reboot", "wrong")
+    assert note() == ("Wrong password", "bad") and f.asks == {"drone1": "reboot"} and "wrong" not in ran[-1][0] and ran[-1][1] == "wrong\n"
+    f.power("drone1", "")
+    assert f.asks == {} and not f.cards["drone1"]["powerAsk"]
+    # the connection breaks at once; it still answers, is gone, and is back with another boot id
+    answers[:] = [R("boot=a\n", "Connection to drone1.local closed by remote host.\n", 255), R("a\n"), R(code=255), R(code=255), R("b\n")]
+    f.power("drone1", "reboot")
+    assert note()[0].startswith("Back after") and note()[1] == "good" and f.down == {} and probed == ["drone1"] and not answers
+    answers[:] = [R("boot=b\npower-ok\n"), R("b\n"), R(code=255), R(code=255)]
+    f.power("drone1", "poweroff")
+    assert "green light" in note()[0] and f.down == {"drone1": "Shut down"} and not answers
+    # one that never comes back
+    monkeypatch.setattr(fleet, "BACK", -1)
+    answers[:] = [R("boot=b\npower-ok\n")]
+    f.power("drone1", "reboot")
+    assert note()[0].startswith("Not back after") and note()[1] == "bad"
+    f.cards["drone1"].pop("ms")
+    ran.clear()
+    f.power("drone1", "reboot")
+    f.power("drone1", "sleep")
+    assert note() == ("Restart needs the Pi online", "bad") and ran == []
+
+
 def test_fleet_log_filter():
     from swarmgcs.app import FleetLog
     rows = [("1", "10:00:01", "vehicle", "INFO", "started"), ("2", "10:00:02", "system", "WARN", "gate stale"),

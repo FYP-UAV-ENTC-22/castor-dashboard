@@ -15,19 +15,21 @@ from PySide6.QtGui import QFont, QGuiApplication, QIcon
 from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterType
 from PySide6.QtQuickControls2 import QQuickStyle
 
-from . import config, fleet, net, rtcm, term
+from . import config, fleet, net, qgcwin, rtcm, term, vnc
 from .fleet import RING, check_host, fleet_main
 from .link import link_main, radio_ports
 from .px4 import FIX
 from .voice import Announcer, Speaker
 
 qmlRegisterType(term.View, "Castor", 1, 0, "TerminalView")
+qmlRegisterType(vnc.View, "Castor", 1, 0, "DesktopView")
 
 now = time.monotonic
 GOOD, WARN, BAD, OFF, NORM = "good", "warn", "bad", "off", "norm"
 SEV = ["Emergency", "Alert", "Critical", "Error", "Warning", "Notice", "Info", "Debug"]
 COLORS = ["#4aa3df", "#e0a030", "#b58be0", "#59b89a"]
 T_FAINT = "#666666"
+QGC_MAY = ["Nothing", "Questions", "Questions and parameters", "Also calibration and restart"]         # config "qgc", see qgc.py
 
 
 def age(t):
@@ -147,8 +149,9 @@ class Drone(QObject):
 
 class Bridge(QObject):
     topChanged, rtcmChanged, cfgChanged, portsChanged, muteChanged = Signal(), Signal(), Signal(), Signal(), Signal()
-    termShown = Signal(int)
+    termShown, deskShown = Signal(int), Signal()
     fleetChanged, fleetSelChanged, fleetDeployChanged, fleetTeamChanged, wifiChanged = Signal(), Signal(), Signal(), Signal(), Signal()
+    calmChanged = Signal()
     spoken = ""
 
     def __init__(self, conn, fconn=None):
@@ -171,6 +174,9 @@ class Bridge(QObject):
         fleet.VIA = self.cfg["interface"]
         self._terms = term.Terminals(self, self.cfg["term_size"])
         self._terms.save = lambda n: self.keep("term_size", n)
+        self._desk = vnc.Desktop(self, self.cfg["desk_limit"], self.cfg["desk_photo"])
+        self._desk.save = self.keep
+        self._qgc = qgcwin.Qgc(self, lambda: self.cfg["mirror_port"])
         self.ref = None
         self.inhibit = None
         self._drones = [Drone(i, self) for i in range(1, 5)]
@@ -364,6 +370,25 @@ class Bridge(QObject):
             self._terms.open({k: h.get(k, "") for k in ("name", "host", "user", "title", "color")})
             self.termShown.emit(len(self._terms.rows) - 1)
 
+    @Slot(str)
+    def deskOpen(self, name):
+        """Show a Pi's desktop. The one shown before is closed: they share one Wi-Fi."""
+        h = next((h for h in self._fleet if h["name"] == name), None)
+        if h:
+            if self._desk.name != name or self._desk.state_ == "bad":
+                self._desk.open({k: h.get(k, "") for k in ("name", "host", "user", "title")})
+            self.deskShown.emit()
+
+    @Slot(str, str, str)
+    def fleetPower(self, name, what, password):
+        """Restart (reboot) a Pi or shut it down (poweroff); "" takes the question for its password back.
+        Not while the telemetry says its drone is armed; the Pi asks its own update gate too."""
+        h = next((h for h in self._fleet if h["name"] == name), {})
+        d = (self.s["drones"].get(h.get("slot")) if self.s and h.get("role") != "test" else None) or {}
+        if what and d.get("armed") and d["t"]:
+            return self.fsend("note", name, f"{h['title']}'s flight controller is armed: not done", "bad")
+        self.fsend("power", name, what, password)
+
     @Slot()
     def fleetRefresh(self):
         self.fsend("releases")
@@ -525,6 +550,9 @@ class Bridge(QObject):
         was = self.alerts.get("rtcm", False)
         self.alert("rtcm", bad, "GCS", "Corrections stopped", 3, "Corrections running again")
         armed = any(d["armed"] for d in s["drones"].values())
+        if armed != self._desk.calm:
+            self._desk.calm = armed                 # the drones need the Wi-Fi more
+            self.calmChanged.emit()
         if bad and (not was or armed):
             self.ann.cancel("rtcm_run")
             self.ann.event("rtcm_stop")
@@ -674,7 +702,7 @@ class Bridge(QObject):
                 return "Radio limit must be 200 to 5000 B/s"
             if c["link_warn"] >= c["link_lost"]:
                 return "Link warning must be shorter than link lost"
-            if not 0 <= c["qgc"] <= 2:
+            if not 0 <= c["qgc"] < len(QGC_MAY):
                 return "Not a setting for QGroundControl"
             if not 0 <= c["voice_level"] <= 3 or not 0 <= c["voice_volume"] <= 100:
                 return "Voice volume must be 0 to 100"
@@ -731,6 +759,10 @@ class Bridge(QObject):
     ports = Property("QVariantList", lambda s: s._ports, notify=portsChanged)
     drones = Property("QVariantList", lambda s: s._drones, constant=True)
     terms = Property(QObject, lambda s: s._terms, constant=True)
+    desk = Property(QObject, lambda s: s._desk, constant=True)
+    deskCalm = Property(bool, lambda s: s._desk.calm, notify=calmChanged)
+    qgc = Property(QObject, lambda s: s._qgc, constant=True)
+    qgcMay = Property("QVariantList", lambda s: [{"text": t, "value": i} for i, t in enumerate(QGC_MAY)], constant=True)
     fleet = Property("QVariantList", lambda s: s._fleet, notify=fleetChanged)
     fleetSel = Property(str, lambda s: s._fsel, notify=fleetSelChanged)
     fleetHost = Property("QVariantMap", fleetSelHost, notify=fleetChanged)
@@ -789,6 +821,8 @@ def main():
         w.setProperty("page", int(page))
         QTimer.singleShot(int(float(sec) * 1000), lambda: (w.grabWindow().save(path), app.quit()))
     rc = app.exec()
+    bridge._desk.close()
+    bridge._qgc.stop()                              # before the window it is in goes
     del engine
     bridge.speaker.stop()
     bridge._terms.closeAll()

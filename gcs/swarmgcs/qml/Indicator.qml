@@ -15,6 +15,7 @@ Item {
     property string ask: ""
     property string chosen: ""
     signal chose(string value)
+    readonly property bool over: gcs.qgc.window !== null      // QGroundControl's window would cover it
     width: r.implicitWidth + 18; height: parent ? parent.height : 44
     function labelClicked() { pop.visible ? pop.close() : pop.open() }
     HoverHandler { id: hov }
@@ -24,7 +25,7 @@ Item {
         Icon { name: i.icon; color: T.state(i.state_); anchors.verticalCenter: parent.verticalCenter }
         Label_ { text: i.text; visible: i.text !== ""; width: Math.min(implicitWidth, 150); anchors.verticalCenter: parent.verticalCenter }
         Text { visible: i.choices.length > 0; text: "▾"; color: T.text; font.pixelSize: T.body; anchors.verticalCenter: parent.verticalCenter } }
-    Popup { id: pop; y: i.height; x: Math.min(0, i.width - width); width: 340; padding: 14; closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent; enter: null; exit: null
+    Popup { id: pop; popupType: i.over ? Popup.Window : Popup.Item; y: i.height; x: Math.min(0, i.width - width); width: 340; padding: 14; closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent; enter: null; exit: null
         background: Rectangle { color: T.panel; border.color: T.lineHi; radius: 4 }
         contentItem: Column { spacing: 8
             Label_ { text: i.title; font.pixelSize: T.head; font.weight: Font.DemiBold }

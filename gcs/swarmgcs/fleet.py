@@ -5,7 +5,8 @@ SSH connection can never stall the window or the RTK corrections. Watching is re
 changed only on a button press: adding this laptop's fleet key, writing the team's keys, setting
 the Pi up (sudo, once: Docker, robot.yaml, folders, the boot unit), deploying a release
 (release.py) or switching one component's version through the release's castor-update and its
-update gate on the Pi, and deleting a stored image. The FC check only listens: pi/fc-check opens
+update gate on the Pi, deleting a stored image, and restarting or shutting down the Pi (never while
+its update gate says the drone may be armed). The FC check only listens: pi/fc-check opens
 the FC's serial port read-only.
 
 Release images are downloaded from GHCR once, to this laptop (store.py), and every Pi copies them
@@ -71,6 +72,7 @@ TRIES = 3           # failed probes in a row before a connected host counts as g
 TIMEOUT = 12.0      # s before a probe counts as no answer
 PULLS = 6           # tries to copy a release's images to a Pi over a connection that breaks
 GONE = 300.0        # s a Pi may be away from the network in the middle of that
+BACK = 240.0        # s a Pi gets to come back after a restart
 RING = 5000         # log lines kept per host in memory
 VIA = ""            # the network interface that reaches the Pis; "": the kernel's routes decide
 
@@ -215,6 +217,27 @@ def install_script(pub):
             f"if grep -qsF {b} $f; then echo present; else "
             '{ [ -z "$(tail -c 1 $f)" ] || echo >> $f; } && '
             f"printf '%s\\n' {k} >> $f && echo added; fi")
+
+
+def power_rule(user):
+    """The sudo rule that lets the Pi's login restart it and shut it down without a password, and nothing
+    else. Set up installs it, or the first restart that had to ask for the password."""
+    return f"# Written by the CASTOR dashboard: its Restart and Shut down.\n{user} ALL=(root) NOPASSWD: /usr/bin/systemctl reboot, /usr/bin/systemctl poweroff\n"
+
+
+POWER = "/etc/sudoers.d/zz-castor-power"        # zz: for sudo the last rule that fits counts
+
+
+def power_script(what, user, password):
+    """Restart (reboot) or shut down (poweroff) a Pi, unless its update gate says no at this moment.
+    With a password (the first line on stdin) also install the rule, so it is not asked for again."""
+    do = f"/usr/bin/systemctl {what}"
+    # a name with a dot is ignored by sudo until it is checked and renamed
+    root = (f"umask 337; t={POWER}.new; printf %s {shlex.quote(power_rule(user))} > $t && visudo -cqf $t && mv -f $t {POWER} || rm -f $t; {do}")
+    return ("set -- $(cat /run/castor/update_gate 2>/dev/null)\n"
+            'case "$2" in ""|*[!0-9]*) ;; *) [ $(($(date +%s) - $2)) -gt 5 ] || [ "$1" = allow ] || { echo "gate=$*"; exit 9; } ;; esac\n'
+            "echo boot=$(cat /proc/sys/kernel/random/boot_id)\n"
+            + (f"sudo -S -p '' sh -c {shlex.quote(root)}" if password else f"sudo -n {do}") + " && echo power-ok\n")
 
 
 KEY_TYPE = re.compile(r"(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp\d+|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)")
@@ -653,6 +676,8 @@ class Fleet:
         self.busy = threading.Lock()                # one deploy or download at a time
         self.store, self.server = store.Store(), None       # the images on this laptop, and the registry the Pis see
         self.fcs = {}                               # name -> (FC check summary, state)
+        self.asks = {}                              # name -> reboot | poweroff that waits for the Pi's password
+        self.down = {}                              # name -> what is said while it does not answer after a shutdown or restart
         self.team = read_team()                     # None while there is no fleet/team_keys
         self.team_note, self.changed_team, self.fps = ("", ""), True, {}
         self.changed, self.stop = True, threading.Event()
@@ -684,6 +709,8 @@ class Fleet:
             return False
         else:
             state, text = ssh_error(err)
+            if state == "off" and h["name"] in self.down:
+                text = self.down[h["name"]]
             card = dict(h, state=state, status=text, containers=[], checked=time.time(), needsPassword="Permission denied" in err)
             if text.startswith("Host key"):
                 card["fingerprint"], card["keyChanged"] = self.print_of(self.host_key(h)), state == "bad"
@@ -697,6 +724,10 @@ class Fleet:
             if h["name"] in self.fcs:
                 card["fcCheck"], card["fcCheckState"] = self.fcs[h["name"]]
             self.team_status(card)
+            if ok and self.down.get(h["name"], "").startswith("Shut down"):
+                self.down.pop(h["name"])            # somebody started it again
+            if h["name"] in self.asks:
+                card["powerAsk"] = self.asks[h["name"]]
             self.cards[h["name"]] = card
             self.changed = True
         self.follow(h, d)
@@ -805,6 +836,7 @@ class Fleet:
         with tarfile.open(fileobj=buf, mode="w:gz") as tar:
             for fname, data, mode in (("robot.yaml", robot_yaml(h, hw).encode(), 0o644),
                                       ("castor-stack.service", open(os.path.join(release.PI, "castor-stack.service"), "rb").read(), 0o644),
+                                      ("castor-power", power_rule(h["user"]).encode(), 0o440),
                                       ("setup", open(os.path.join(release.PI, "setup"), "rb").read(), 0o755)):
                 ti = tarfile.TarInfo(fname)
                 ti.size, ti.mode, ti.mtime = len(data), mode, int(time.time())
@@ -844,6 +876,84 @@ class Fleet:
             self.set_note(name, "Set up done", "good")
         else:
             self.set_note(name, "Wrong password" if wrong else "Set up failed: see the log", "bad")
+        self.connect(name)
+
+    # ---- restart and shut down
+    def ask_power(self, name, what):
+        with self.lock:
+            self.asks.pop(name, None) if not what else self.asks.__setitem__(name, what)
+            if name in self.cards:
+                self.cards[name] = dict(self.cards[name], powerAsk=what)
+            self.changed = True
+
+    def power(self, name, what, password=""):
+        """Restart (reboot) or shut down (poweroff) one Pi. It asks for the Pi's password only if sudo
+        does; "" as what takes that question back."""
+        h, c = self.host(name), self.cards.get(name, {})
+        if not h or what not in ("", "reboot", "poweroff"):
+            return
+        if not what:
+            return self.ask_power(name, "")
+        word, done = ("Restart", "Restarting") if what == "reboot" else ("Shutdown", "Shutting down")
+        if c.get("ms") is None:
+            return self.set_note(name, f"{word} needs the Pi online", "bad")
+        if c.get("update", "").startswith("running") or self.busy.locked():
+            return self.set_note(name, f"No {word.lower()} while a deploy runs", "bad")
+        self.set_note(name, f"{done}...", "warn")
+        self.say(name, "power", f"{word} of {h['title']}")
+        try:
+            r = subprocess.run(ssh_cmd(h, power_script(what, h["user"], password)), input=password + "\n" if password else "",
+                               capture_output=True, text=True, timeout=25, errors="replace")
+            out, err = r.stdout, r.stderr
+        except subprocess.TimeoutExpired:
+            out, err = "", "timed out"
+        boot = next((x[5:] for x in out.splitlines() if x.startswith("boot=")), "")
+        if "gate=" in out:
+            self.say(name, "power", f"Refused, the update gate says: {out.split('gate=', 1)[1].strip()}", "ERROR")
+            return self.set_note(name, f"No {word.lower()}: the update gate says the drone may be armed or flying", "bad")
+        if "power-ok" not in out and ("password is required" in err or "a terminal is required" in err):
+            self.set_note(name, "", "")
+            return self.ask_power(name, what)
+        if "power-ok" not in out and ("incorrect password" in err or "try again" in err or "no password was provided" in err):
+            self.set_note(name, "Wrong password", "bad")
+            return self.ask_power(name, what)
+        # the connection may end before it can say that all went well
+        if "power-ok" not in out and not (boot and ("closed" in err or "timed out" in err or not err.strip())):
+            self.say(name, "power", f"{word} failed: " + (err.strip().splitlines() or ["no answer"])[-1], "ERROR")
+            return self.set_note(name, f"{word} failed: see the log", "bad")
+        self.ask_power(name, "")
+        self.down[name] = "Restarting" if what == "reboot" else "Shut down"
+        # the shared connection would only notice after its keepalives
+        subprocess.run(["ssh", "-o", control_path(), "-O", "exit", f"{h['user']}@{h['host']}"], capture_output=True, timeout=10)
+        self.went(h, what, boot)
+
+    def went(self, h, what, boot):
+        """Follow a Pi that was told to restart or to shut down, until it is back or gone."""
+        name, t0, end = h["name"], time.monotonic(), time.monotonic() + (BACK if what == "reboot" else 60)
+        cmd = ["-o", "ControlPath=none", "-o", "ConnectTimeout=4"]
+        missing = 0
+        while time.monotonic() < end and not self.stop.is_set() and self.host(name) is h:
+            self.stop.wait(2)
+            try:
+                full = ssh_cmd(h, "cat /proc/sys/kernel/random/boot_id")
+                r = subprocess.run(full[:1] + cmd + full[1:], capture_output=True, text=True, timeout=TIMEOUT)
+                now_ = r.stdout.strip() if r.returncode == 0 else ""
+            except subprocess.TimeoutExpired:
+                now_ = ""
+            s = int(time.monotonic() - t0)
+            missing = 0 if now_ else missing + 1
+            if what == "reboot" and now_ and now_ != boot:
+                self.down.pop(name, None)
+                self.say(name, "power", f"Back after {s} s")
+                self.set_note(name, f"Back after {s} s", "good")
+                return self.connect(name)
+            if what == "poweroff" and missing >= 2:
+                self.say(name, "power", f"No longer answers after {s} s")
+                self.set_note(name, "Wait until its green light stays off before you take its power away. To start it: its button (Pi 5), or power off and on.", "")
+                return self.connect(name)
+            self.set_note(name, f"{'Restarting' if what == 'reboot' else 'Shutting down'}, {s} s...", "warn")
+        self.down.pop(name, None)
+        self.set_note(name, f"Not back after {BACK:.0f} s: look at it, then press Connect" if what == "reboot" else "It still answers: see the log", "bad")
         self.connect(name)
 
     # ---- FC check: listens on the FC's serial port, read-only (pi/fc-check)
@@ -1411,7 +1521,7 @@ class Fleet:
         threading.Thread(target=self.releases, daemon=True).start()
         actions = {"trust": self.trust, "access": self.access, "setup": self.setup, "deploy": self.deploy, "download": self.download, "forget": self.forget, "releases": self.releases,
                    "connect": self.connect, "save_host": self.save_host, "remove_host": self.remove_host,
-                   "interface": self.interface, "switch": self.switch, "delete_image": self.delete_image, "fc": self.fc_check, "team_add": self.team_add, "team_remove": self.team_remove, "team_write": self.team_write}
+                   "interface": self.interface, "switch": self.switch, "delete_image": self.delete_image, "power": self.power, "note": self.set_note, "fc": self.fc_check, "team_add": self.team_add, "team_remove": self.team_remove, "team_write": self.team_write}
         try:
             while True:
                 if select.select([self.conn], [], [], 0.3)[0]:

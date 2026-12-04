@@ -20,6 +20,8 @@ Canvas {
         else if (name === "setup") { for (const [y, x] of [[5, 15], [12, 8], [19, 17]]) { ln(3, y, 21, y); g.save(); g.fillStyle = T.toolbar; ci(x, y, 2.8, true); g.restore(); ci(x, y, 2.8) } }
         else if (name === "fleet") { for (const y of [3.5, 10, 16.5]) { g.strokeRect(4, y, 16, 4.5); ci(7.5, y + 2.25, 1.1, true) } }
         else if (name === "term") { g.strokeRect(2.5, 4, 19, 16); ln(6.5, 9, 10, 12, 6.5, 15); ln(12, 15.5, 17, 15.5) }
+        else if (name === "desk") { g.strokeRect(2.5, 4, 19, 12.5); ln(12, 16.5, 12, 20.5); ln(7.5, 20.5, 16.5, 20.5) }
+        else if (name === "qgc") { ci(12, 12, 9.2); ln(12, 5.5, 16, 16.5, 12, 14, 8, 16.5, 12, 5.5) }
         else if (name === "wifi") { ci(12, 19, 1.8, true); ar(12, 19, 6, -135, -45); ar(12, 19, 11, -135, -45); ar(12, 19, 16, -132, -48) }
         else if (name === "wired") { g.strokeRect(4, 5, 16, 11); for (const x of [8, 12, 16]) ln(x, 5, x, 9); ln(12, 16, 12, 21) }
         else if (name === "refresh") { ar(12, 12, 8, -30, 250); ln(19.4, 2.8, 19, 8, 13.8, 7.6) }

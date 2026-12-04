@@ -14,6 +14,14 @@ ADD --checksum=sha256:6f52a751e2349abe7a76735eb09dc1875298c77ea2342ffd2fef79ff81
 ADD --checksum=sha256:141d612cc0a95ed7efc1ca936b845c2364967f2e9217c5dbfcf69fc4d6c65860 \
     https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ljspeech/medium/en_US-ljspeech-medium.onnx.json /
 
+# QGroundControl for the QGC page (qgcwin.py): its released program, unchanged, unpacked because
+# the container cannot mount an AppImage. Its source and licences (Apache 2.0 or GPL 3):
+# https://github.com/mavlink/qgroundcontrol/tree/v5.1.5
+FROM ubuntu:24.04 AS qgc
+ADD --checksum=sha256:9a47e4cf269d9e4f897f582f6b19aa7ebf1e9e67c9d68a532a45b541354bc344 \
+    https://github.com/mavlink/qgroundcontrol/releases/download/v5.1.5/QGroundControl-x86_64.AppImage /q/QGC.AppImage
+RUN cd /q && chmod +x QGC.AppImage && ./QGC.AppImage --appimage-extract >/dev/null && chmod -R a+rX squashfs-root && rm QGC.AppImage
+
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -57,6 +65,8 @@ RUN apt-get update \
     && apt-get clean && rm -rf /var/lib/apt/lists/* \
     && userdel -r ubuntu \
     && chmod 0666 /etc/passwd /etc/group
+
+COPY --from=qgc /q/squashfs-root /opt/qgc
 
 COPY gcs/requirements.txt /tmp/requirements.txt
 RUN python3 -m venv /opt/venv \
