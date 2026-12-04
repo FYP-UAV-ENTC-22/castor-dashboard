@@ -34,9 +34,9 @@ Rectangle {
                     Label_ { text: v.d.bat || ""; color: T.state(v.d.batS); font.pixelSize: T.value; font.weight: Font.DemiBold; width: parent.width }
                     Label_ { text: v.d.batd || ""; color: v.d.batdS === "norm" ? T.dim : T.faint; font.pixelSize: T.small; width: parent.width } } } } }
     Rectangle { id: l2; anchors.top: inst.bottom; width: parent.width; height: 1; color: T.line }
-    Grid { id: vals; anchors { top: l2.bottom; topMargin: 6; left: parent.left; leftMargin: 14; right: parent.right } columns: 2
-        Repeater { model: [["Height", "alt"], ["Speed", "speed"], ["Climb", "climb"], ["To base", "base"], ["Nearest", "near"], ["Loss (10 s)", "loss"]]
-            Item { required property var modelData; width: vals.width / 2; height: 42
+    Grid { id: vals; anchors { top: l2.bottom; topMargin: 6; left: parent.left; leftMargin: 14; right: parent.right } columns: 3
+        Repeater { model: [["Height", "alt"], ["Speed", "speed"], ["Climb", "climb"], ["To base", "base"], ["Nearest", "near"], ["Loss (10 s)", "loss"], ["Flight time", "flight"], ["Arms", "arms"]]
+            Item { required property var modelData; width: vals.width / 3; height: 42
                 Label_ { text: modelData[0]; color: T.dim; font.pixelSize: T.small; height: 16 }
                 Label_ { y: 16; text: v.d[modelData[1]] || ""; color: T.state(v.d[modelData[1] + "S"]); font.pixelSize: T.head; height: 22; width: parent.width - 4 } } } }
     Label_ { anchors { left: parent.left; leftMargin: 14; right: parent.right; rightMargin: 8; bottom: parent.bottom; bottomMargin: 8 } text: v.d.pos || ""; color: v.d.posS === "norm" ? T.dim : T.faint; font.pixelSize: T.small }

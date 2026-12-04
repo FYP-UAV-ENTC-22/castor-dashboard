@@ -181,6 +181,7 @@ class Bridge(QObject):
         self.inhibit = None
         self._drones = [Drone(i, self) for i in range(1, 5)]
         self.alerts = {}
+        self.flight = {}            # sysid -> armed time this connection (flight_tick); cleared on Disconnect
         self.nt = QSocketNotifier(conn.fileno(), QSocketNotifier.Read, self)
         self.nt.activated.connect(self.recv)
         self.tick = QTimer(self, interval=200)
@@ -193,7 +194,7 @@ class Bridge(QObject):
         self.vtick.timeout.connect(self.speak)
         self.vtick.start()
         # control panel: the payload's status over LoRa (lora.py), read in its own thread
-        self.lora = lora.LoraLink(lambda: self.cfg.get("lora_port", "auto"))
+        self.lora = lora.LoraLink(lambda: self.cfg.get("lora_port", "auto"), lambda: self.cfg.get("log_dir", ""))
         self._ctrl = self.lora.view(self.cfg["names"])
         self.lora.start()
         self.ctick = QTimer(self, interval=500)
@@ -207,6 +208,12 @@ class Bridge(QObject):
         if v != self._ctrl:
             self._ctrl = v
             self.ctrlChanged.emit()
+
+    @Slot(int, bool)
+    def setRaptor(self, num, on):
+        """Control page: drone num's RAPTOR switch. Goes out over LoRa after the next status frame."""
+        self.lora.set_raptor(num, on)
+        self.refreshCtrl()
 
     # ---- feed
     def recv(self):
@@ -535,6 +542,8 @@ class Bridge(QObject):
         live = {i: d for i, d in s["drones"].items() if d["t"] and age(d["t"]) < c["link_lost"] and d["lat"] and age(d["t_pos"]) < c["link_lost"]}
         for dr in self._drones:
             d = s["drones"][dr.i]
+            if s["radio"]["state"] != "off":
+                self.flight_tick(dr.i, d)   # after Disconnect the last telemetry stays: not a new flight
             dr.set(self.fmt(dr.i, d, live, s["rtcm"]["pos"]))
             nm = c["names"][dr.i - 1]
             src = f"D{dr.i}"
@@ -629,6 +638,26 @@ class Bridge(QObject):
             self._rtcm = rows
             self.rtcmChanged.emit()
 
+    def flight_tick(self, i, d):
+        """Add up drone i's armed time: every arm/disarm since the first connect, until Disconnect.
+        A telemetry gap keeps the clock running while the drone was last seen armed (it is still flying)."""
+        f = self.flight.setdefault(i, {"total": 0.0, "since": None, "arms": 0})
+        armed = bool(d and d["t"] and d["armed"])
+        if armed and f["since"] is None:
+            f["since"] = now()
+            f["arms"] += 1
+        elif not armed and f["since"] is not None and d and d["t"] and d["armed"] is False:
+            f["total"] += now() - f["since"]
+            f["since"] = None
+
+    def flight_text(self, i):
+        f = self.flight.get(i)
+        if not f or (not f["arms"]):
+            return "--", OFF
+        t = f["total"] + (now() - f["since"] if f["since"] is not None else 0)
+        h, m, sec = int(t // 3600), int(t % 3600 // 60), int(t % 60)
+        return (f"{h}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"), (WARN if f["since"] is not None else NORM)
+
     def fmt(self, i, d, live, base):
         c = self.cfg
         o = {"name": c["names"][i - 1], "seen": False}
@@ -641,6 +670,9 @@ class Bridge(QObject):
             for k in keys:
                 put(k, "--", OFF)
             o.update(linkS=OFF, link="No link", pct=-1, fixn=0, hdg=-1, brg=-1, live=False, x=0, y=0)
+            put("flight", *self.flight_text(i))
+            n = self.flight.get(i, {}).get("arms", 0)
+            put("arms", str(n) if n else "--", NORM if n else OFF)
             return o
         o["seen"] = True
         lost = a > c["link_lost"]
@@ -683,17 +715,23 @@ class Bridge(QObject):
         put("near", f"{min(ds)[0]:.1f} m to D{min(ds)[1]}" if ds else "--", g(NORM, d["t_pos"]))
         put("loss", "--" if d["loss"] is None else f"{d['loss']:.1f} %", g(WARN if (d["loss"] or 0) > 10 else NORM))
         put("rate", "--" if d["rate"] is None else f"{d['rate']:.0f} B/s", g(NORM))
+        put("flight", *self.flight_text(i))
+        n = self.flight.get(i, {}).get("arms", 0)
+        put("arms", str(n) if n else "--", NORM if n else OFF)
         return o
 
     # ---- actions
     @Slot(str)
     def toggle(self, which):
         on = self._top[which]["on"]
+        if on and which == "radio":
+            self.flight.clear()             # flight times count from the next connect
         self.send("disconnect", [which]) if on else self.send("connect", dict(self.cfg), [which])
 
     @Slot()
     def connectAll(self):
         if self._top["anyOn"]:
+            self.flight.clear()             # flight times count from the next connect
             self.send("disconnect", ["base", "radio"])
         else:
             self.send("connect", dict(self.cfg), ["base", "radio"])
