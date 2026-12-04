@@ -3,7 +3,7 @@
 # dashboard's "Set up" copies this, robot.yaml and castor-stack.service to the Pi and
 # runs it with sudo; it is safe to run again (each step is skipped if already done).
 #
-#   sudo bash setup --user NAME --dir DIR [--replace-robot] [--uart]
+#   sudo bash setup --user NAME --dir DIR [--replace-robot] [--uart] [--payload-time]
 #
 #   --user NAME       the login the dashboard uses (joins the docker and dialout groups)
 #   --dir DIR         where robot.yaml and castor-stack.service were copied
@@ -26,6 +26,9 @@
 #      there is internet. It is not started: the dashboard starts it while somebody looks
 #   9. with --uart: the uart0 overlay (a dated backup of config.txt; applies after a reboot) and
 #      /dev/castor-fc, a udev name for that UART
+#  10. with --payload-time (drones): the payload ESP (192.168.4.1) as the only time server, polled every
+#      16-32 s, so all drones keep the ESP's clock (pose delays and zenoh need them to agree; real
+#      time does not matter)
 #
 # Only steps 1 and 8 need internet, and only if something is missing: images come from the
 # dashboard's laptop. It does not pull images, start the stack, reboot, or talk to the
@@ -37,12 +40,14 @@ USER_NAME=""
 DIR=""
 REPLACE=0
 UART=0
+PTIME=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --user) USER_NAME="$2"; shift 2 ;;
         --dir) DIR="$2"; shift 2 ;;
         --replace-robot) REPLACE=1; shift ;;
         --uart) UART=1; shift ;;
+        --payload-time) PTIME=1; shift ;;
         -h|--help) sed -n '2,32p' "$0" | sed 's/^# \?//'; exit 0 ;;
         *) echo "setup: unknown option '$1'" >&2; exit 1 ;;
     esac
@@ -190,5 +195,29 @@ if [ "$UART" -eq 1 ]; then
         'SUBSYSTEM=="tty", KERNEL=="ttyAMA*", KERNELS=="1f00030000.serial", SYMLINK+="castor-fc"' > /etc/udev/rules.d/70-castor-fc.rules
     udevadm control --reload && udevadm trigger --action=change --subsystem-match=tty || true
     echo "    /dev/castor-fc names the UART on GPIO 14/15"
+fi
+if [ "$PTIME" -eq 1 ]; then
+    say "Time from the payload ESP"
+    conf=/etc/systemd/timesyncd.conf.d/castor-esp.conf
+    want='# CASTOR: the payload ESP32 (castor-wifi) is the drones'"'"' clock. They must agree with it, not with UTC:
+# no fallback servers (they would disagree with it), polled often so a step on the ESP is followed fast.
+[Time]
+NTP=192.168.4.1
+FallbackNTP=
+PollIntervalMinSec=16
+PollIntervalMaxSec=32
+'
+    if [ "$(cat "$conf" 2>/dev/null)" = "$(printf %s "$want")" ]; then
+        echo "    already set"
+    else
+        mkdir -p "${conf%/*}" && printf %s "$want" > "$conf"
+        echo "    $conf written"
+    fi
+    for other in chrony ntpsec ntp; do
+        systemctl is-active -q "$other" 2>/dev/null && echo "warning: $other is running and sets the clock too: disable it so timesyncd follows the ESP" >&2
+    done
+    timedatectl set-ntp true 2>/dev/null || true
+    systemctl restart systemd-timesyncd && echo "    systemd-timesyncd follows 192.168.4.1" \
+        || echo "warning: systemd-timesyncd is not there: the drone will not follow the ESP's clock" >&2
 fi
 say "Done"
