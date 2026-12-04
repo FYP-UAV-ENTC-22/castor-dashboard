@@ -32,7 +32,7 @@ def card(h, out=V_OUT, **k):
 def snapshot(**k):
     off = dict(state="off", status="No answer", containers=[], parts=[])
     hosts = [card({"name": "drone1", "slot": 1}), card({"name": "drone2", "slot": 2}), dict(fleet.normalize({"name": "drone3", "slot": 3}), **off),
-             card({"name": "payload", "slot": 4, "role": "payload"}, "now=1\ndocker=29\nready=1\nrobot=4 payload\n"),
+             card({"name": "spare", "slot": 6, "role": "test"}, "now=1\ndocker=29\nready=1\nrobot=6 spare\n"),
              dict(fleet.normalize({"name": "raspberrypi", "slot": 5, "role": "test", "user": "endeavor360", "title": "Test Pi 4"}), **dict(
                  off, state="bad", status="Host key changed", fingerprint="SHA256:Zm9v", keyChanged=True))]
     logs = [("drone1", f"{i:04}", "10:00:01", "system", "WARN" if i % 9 == 0 else "INFO", f"line {i} " + "of a log that is long enough to be cut off at the right edge " * 4) for i in range(60)]
@@ -156,9 +156,9 @@ def test_fleet_page(tmp_path, monkeypatch):
         assert sent() == []
         click(find("Delete the copy?"))
         assert sent() == [("forget", "b" * 12)]
-        click(next(i for i in items() if i.property("text") == "Payload" and i.property("on") is not None))
+        click(next(i for i in items() if i.property("text") == "Spare" and i.property("on") is not None))
         click(find("Deploy"))
-        assert sent() == [("deploy", ["payload"], "b" * 12)]
+        assert sent() == [("deploy", ["spare"], "b" * 12)]
         # buttons on a card do their own thing only
         click(find("Connect", 0) if find("Connect", 0).y() > 100 else find("Connect", 1))
         click(find("Trust the new key"))
@@ -253,7 +253,7 @@ def test_fleet_page(tmp_path, monkeypatch):
         name.setProperty("text", "drone4")
         click(find("Add"))
         c = sent()
-        assert len(c) == 1 and c[0][0] == "save_host" and c[0][1]["name"] == "drone4" and c[0][1]["slot"] == "6" and shown("3 of 5 Pis connected")
+        assert len(c) == 1 and c[0][0] == "save_host" and c[0][1]["name"] == "drone4" and c[0][1]["slot"] == "7" and shown("3 of 5 Pis connected")
         w.setProperty("width", 1160)
         w.setProperty("height", 740)
         spin(.4)

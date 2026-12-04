@@ -18,9 +18,10 @@ connected) is left alone until Connect or Refresh is pressed.
 What the team shares is in the checkout, tracked by git: castor-dashboard/fleet/ (CONF) holds
 fleet.json (the Pis), team_keys (public keys) and known_hosts (the Pis' public host keys). The
 window's Add, Edit and Remove write fleet.json; commit it to share it. Naming convention: drone N
-is host droneN.local, user droneN, dashboard slot N; the payload is payload.local, slot 4. What
-belongs to this laptop stays in the state folder: the fleet key's private half, and the container
-logs (a ring for the window, appended to <state>/fleet/logs/<name>/<date>.log).
+is host droneN.local, user droneN, dashboard slot N. The payload has no Pi: its ESP32 is on the
+Control page (lora.py). What belongs to this laptop stays in the state folder: the fleet key's
+private half, and the container logs (a ring for the window, appended to
+<state>/fleet/logs/<name>/<date>.log).
 
 The fleet key (<state>/fleet/ssh/id_ed25519, no passphrase, one per laptop) lets the dashboard
 reach the Pis without the desktop's SSH agent, so it works the same in the container and on
@@ -76,13 +77,14 @@ BACK = 240.0        # s a Pi gets to come back after a restart
 RING = 5000         # log lines kept per host in memory
 VIA = ""            # the network interface that reaches the Pis; "": the kernel's routes decide
 
-DEFAULT = [{"name": f"drone{i}", "slot": i, "role": "drone"} for i in (1, 2, 3)] + [{"name": "payload", "slot": 4, "role": "payload"}]
+DEFAULT = [{"name": f"drone{i}", "slot": i, "role": "drone"} for i in (1, 2, 3)]
 COMPONENTS = release.COMPONENTS + ("zenoh-bridge",)
-ROLES = ("drone", "payload", "test")
+ROLES = ("drone", "test")
+PAYLOAD = 4         # the MAV_SYS_ID of the payload's flight controller, which has no Pi: no Pi takes it
 
 
 def normalize(h):
-    """Fill the convention: host <name>.local, user <name>, title "Drone N" / "Payload"."""
+    """Fill the convention: host <name>.local, user <name>, title "Drone N"."""
     h = dict(h)
     n = h["name"]
     h.setdefault("host", f"{n}.local")
@@ -134,6 +136,8 @@ def check_host(new, hosts, old=""):
         return None, "Role: " + ", ".join(ROLES)
     if not re.fullmatch(r"[1-9]\d?", d["slot"]):
         return None, "Number: 1 to 99, the flight controller's MAV_SYS_ID"
+    if int(d["slot"]) == PAYLOAD:
+        return None, f"Number {PAYLOAD} is the payload's flight controller"
     if any(h["name"] != old and h.get("slot") == int(d["slot"]) for h in hosts):
         return None, f"Number {d['slot']} is taken"
     if d["host"] and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", d["host"]):
@@ -415,14 +419,12 @@ def robot_yaml(h, hw):
     """robot.yaml for a host, from the naming convention (fleet.json may override id, namespace,
     team_size, team_index, fc). The FC link stays off unless fc: true: nothing talks to a flight
     controller until someone decides it should."""
-    payload = h.get("role") == "payload"
     slot = h.get("slot") or 1
     rid = h.get("id", slot)
     ns = h.get("namespace", h["name"])
-    size = h.get("team_size", 1 if payload else 3)
-    idx = h.get("team_index", 0 if payload else slot - 1)
+    size = h.get("team_size", 3)
+    idx = h.get("team_index", slot - 1)
     fc = "true" if h.get("fc") else "false"
-    role = "payload" if payload else "drone"
     # the name Set up gives the UART on GPIO 14/15 of a Pi 5 drone (its --uart condition)
     dev = "/dev/castor-fc" if h.get("role", "drone") == "drone" and hw == "rpi5" else "/dev/ttyAMA0"
     return f"""# /etc/castor/robot.yaml: who this host is, written by the CASTOR dashboard's "Set up".
@@ -461,7 +463,7 @@ uwb:
   device: /dev/ttyACM0
 
 zenoh:
-  role: {role}
+  role: drone
   connect: []
   listen_address: 0.0.0.0
   listen_port: 7447
@@ -1201,11 +1203,10 @@ class Fleet:
             self.busy.release()
 
     def lacks(self, h, meta, compose):
-        """{repository: digest} of a release that a Pi needs for its role and does not have."""
+        """{repository: digest} of a release that a Pi does not have."""
         c = self.cards.get(h["name"], {})
         here = {i["digest"] for l in c.get("images", {}).values() for i in l} | {x["image"].partition("@")[2] for x in c.get("containers", [])}
-        services, role = release.service_images(compose), release.needs(compose, h.get("role"))
-        return {r: meta["digests"][r] for s, r in services.items() if s in role and meta["digests"][r] not in here}
+        return {r: meta["digests"][r] for r in release.service_images(compose).values() if meta["digests"][r] not in here}
 
     def run_update(self, h, rid, path, pull_only):
         """Copy the release to the Pi and run its castor-update there. The restart runs detached
@@ -1286,14 +1287,11 @@ class Fleet:
             if not files:
                 return
             path, compose, meta = release.bundle_path(rid), files["docker-compose.yml"], json.loads(files["release.json"])
-            profiles = re.search(r"^    profiles:", compose, re.M)
             what = release.text(release.versions(meta)) or rid
             bad = []
             for h in hosts:
                 c = self.cards.get(h["name"], {})
-                if h.get("role") == "payload" and not profiles:
-                    bad.append(f"this release would run the policy on {h['title']}: choose a newer one")
-                elif c.get("ms") is None:
+                if c.get("ms") is None:
                     bad.append(f"{h['title']} is offline")
                 elif not c.get("ready"):
                     bad.append(f"{h['title']} is not set up")

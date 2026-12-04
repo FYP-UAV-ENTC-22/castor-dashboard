@@ -69,8 +69,11 @@ dashboard does not join a Wi-Fi network: do that in the desktop's settings.
 **Add, edit, remove a Pi.** Press Add Pi, or click a card and press Edit or Remove from
 the list. Removing changes nothing on the Pi. The list is `fleet/fleet.json`; each entry
 names only what differs from the convention: drone N is `droneN.local`, user `droneN`,
-slot N (the same slot and colour as on the Fly page); the payload is `payload.local`,
-slot 4. Every other Pi has the role `test` and its own name, user, id and namespace.
+slot N (the same slot and colour as on the Fly page). Every other Pi has the role `test`
+and its own name, user, id and namespace. The payload has no Pi and is not on this page:
+its ESP32 ([castor-payload](https://github.com/FYP-UAV-ENTC-22/castor-payload)) is the
+access point the Pis and this laptop join, so images reach the Pis through it, and its
+status comes over LoRa to the Control page. LoRa carries that status only, never images.
 
 **One Pi.** Click a card to see that Pi alone, with its components in a table: what each
 runs, the versions to switch to, and the images stored on the Pi that can be deleted.
@@ -126,8 +129,7 @@ A Pi changes only when you press one of these.
 Pi user's password, which goes to `sudo` and is not stored) runs
 `gcs/swarmgcs/pi/setup` on the Pi: Docker Engine if missing (needs internet once),
 the docker and dialout groups, `/etc/castor/robot.yaml` written from the naming
-convention (drone N: id N, namespace `droneN`, team slot N-1; the payload: role
-`payload`; the FC link off), `stack.env`, `/var/lib/castor/{models,releases}` and
+convention (drone N: id N, namespace `droneN`, team slot N-1; the FC link off), `stack.env`, `/var/lib/castor/{models,releases}` and
 `castor-stack.service`, which starts the deployed release at boot and never pulls. It also
 writes the rule for Restart and Shut down, and installs a VNC server for the Desktop page
 if the Pi has a desktop but none (needs internet once). On
@@ -172,9 +174,7 @@ Wi-Fi drop does not stop it. Output shows in the Pi's log view as `setup` and
 the gate, for recovery only). To let a Pi with internet download images itself, name the
 registry: `castor-update --from ghcr.io/fyp-uav-entc-22 <rev>`.
 
-A drone runs vehicle, localization, planning, system and the zenoh bridge. The payload
-runs only vehicle, system and the bridge, and pulls only those: `castor-update` reads the
-role from robot.yaml and sets the compose profile.
+Every Pi runs vehicle, localization, planning, system and the zenoh bridge.
 
 **Switch one component** (in a Pi's own view) is a deploy of the Pi's current release
 with that one image exchanged: the same gate, pull first, and only that container

@@ -2,6 +2,5 @@
   {"name": "drone1", "role": "drone", "slot": 1},
   {"name": "drone2", "role": "drone", "slot": 2},
   {"name": "drone3", "role": "drone", "slot": 3},
-  {"name": "payload", "role": "payload", "slot": 4},
   {"name": "raspberrypi", "role": "test", "slot": 5, "user": "endeavor360", "title": "Test Pi 4", "id": 9, "namespace": "test1", "team_index": 1}
 ]}

@@ -21,10 +21,9 @@
 # or a bench Pi with fc.enabled: false) lets an update through. If no CASTOR
 # component is running at all there is nothing to disrupt, so no gate is needed.
 #
-# Which containers run follows robot.yaml's zenoh.role: a drone runs all of them, the
-# payload only vehicle, system and the zenoh bridge (the compose file's "drone" profile;
-# COMPOSE_PROFILES in /etc/castor/stack.env overrides it). The choice is written to the
-# release's .env, which docker compose reads here and at boot.
+# A Pi runs every container of the release. In releases made while the payload was to have
+# a Pi too, localization and planning are in the compose profile "drone", so that profile is
+# always written to the release's .env, which docker compose reads here and at boot.
 #
 # The version a component ran before stays on the Pi, so switching back needs no
 # download; older ones are removed (or delete them from the dashboard).
@@ -80,9 +79,7 @@ for f in release.env images.yml docker-compose.yml; do
 done
 # shellcheck disable=SC1091
 source "$REL/release.env"
-profiles=drone
-grep -qsE "^[^#]*\\brole:[[:space:]]*[\"']?payload\\b" "${CASTOR_ROBOT_CONFIG:-/etc/castor/robot.yaml}" && profiles=""
-[ "$(cat "$REL/.env" 2>/dev/null)" = "COMPOSE_PROFILES=$profiles" ] || echo "COMPOSE_PROFILES=$profiles" > "$REL/.env"
+[ "$(cat "$REL/.env" 2>/dev/null)" = "COMPOSE_PROFILES=drone" ] || echo "COMPOSE_PROFILES=drone" > "$REL/.env"
 compose=(docker compose -f "$REL/docker-compose.yml" -f "$REL/images.yml")
 docker info >/dev/null 2>&1 || die "cannot talk to Docker (are you in the docker group, or root?)"
 mapfile -t ALL < <("${compose[@]}" config --services | grep -vx zenoh-config)
