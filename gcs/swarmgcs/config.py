@@ -19,6 +19,7 @@ DEFAULTS = {
     "term_size": 13,                    # height of the text in the terminals, pixels
     "desk_limit": 4, "desk_photo": False,       # the Pis' desktops: Mbit/s at most (0: no limit), JPEG instead of exact pictures
     "interface": "",                    # network interface that reaches the Pis; "": as the kernel routes
+    "lora_port": "auto",                # ground LoRa receiver (firmware/lora_ground); "auto": found by its ALIVE line
     "log_dir": os.path.join(DATA, "logs") if DATA else
                os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs"),
 }

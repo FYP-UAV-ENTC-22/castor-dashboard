@@ -195,13 +195,13 @@ def test_fleet_page(tmp_path, monkeypatch):
         # the desktop: the one connection goes to the Pi that was clicked last
         g._desk.make = lambda h: ["sleep", "60"]
         click(find("desktop", 1))
-        assert w.property("page") == 5 and g._desk.name == "drone2" and shown("Drone 2: Connecting") and g._desk.go.is_set()
+        assert w.property("page") == 6 and g._desk.name == "drone2" and shown("Drone 2: Connecting") and g._desk.go.is_set()
         shot("desktop")
         w.setProperty("page", 3)
         spin()
         assert not g._desk.go.is_set()                                                # nothing is asked for now
         g._desk.close()
-        w.setProperty("page", 6)
+        w.setProperty("page", 7)
         spin()
         assert any("QGroundControl" in str(i.property("text")) for i in items()) and g._qgc.state_ == "none"
         shot("qgc")

@@ -15,7 +15,7 @@ from PySide6.QtGui import QFont, QGuiApplication, QIcon
 from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterType
 from PySide6.QtQuickControls2 import QQuickStyle
 
-from . import config, fleet, net, qgcwin, rtcm, term, vnc
+from . import config, fleet, lora, net, qgcwin, rtcm, term, vnc
 from .fleet import RING, check_host, fleet_main
 from .link import link_main, radio_ports
 from .px4 import FIX
@@ -151,7 +151,7 @@ class Bridge(QObject):
     topChanged, rtcmChanged, cfgChanged, portsChanged, muteChanged = Signal(), Signal(), Signal(), Signal(), Signal()
     termShown, deskShown = Signal(int), Signal()
     fleetChanged, fleetSelChanged, fleetDeployChanged, fleetTeamChanged, wifiChanged = Signal(), Signal(), Signal(), Signal(), Signal()
-    calmChanged = Signal()
+    calmChanged, ctrlChanged = Signal(), Signal()
     spoken = ""
 
     def __init__(self, conn, fconn=None):
@@ -192,8 +192,21 @@ class Bridge(QObject):
         self.vtick = QTimer(self, interval=100)
         self.vtick.timeout.connect(self.speak)
         self.vtick.start()
+        # control panel: the payload's status over LoRa (lora.py), read in its own thread
+        self.lora = lora.LoraLink(lambda: self.cfg.get("lora_port", "auto"))
+        self._ctrl = self.lora.view(self.cfg["names"])
+        self.lora.start()
+        self.ctick = QTimer(self, interval=500)
+        self.ctick.timeout.connect(self.refreshCtrl)
+        self.ctick.start()
         self.scanPorts()
         self.refresh()
+
+    def refreshCtrl(self):
+        v = self.lora.view(self.cfg["names"])
+        if v != self._ctrl:
+            self._ctrl = v
+            self.ctrlChanged.emit()
 
     # ---- feed
     def recv(self):
@@ -772,6 +785,7 @@ class Bridge(QObject):
     fleetDir = Property(str, lambda s: s.fdir, notify=fleetChanged)
     fleetConf = Property(str, lambda s: s.fconf, notify=fleetChanged)
     wifi = Property("QVariantMap", lambda s: s._wifi, notify=wifiChanged)
+    ctrl = Property("QVariantMap", lambda s: s._ctrl, notify=ctrlChanged)
     fleetKey = Property(str, lambda s: s.fkey, notify=fleetChanged)
     fleetReleases = Property("QVariantList", lambda s: s._rels, notify=fleetDeployChanged)
     fleetDeployNote = Property("QVariantList", lambda s: s._dep, notify=fleetDeployChanged)
@@ -825,6 +839,7 @@ def main():
     bridge._qgc.stop()                              # before the window it is in goes
     del engine
     bridge.speaker.stop()
+    bridge.lora.stop()
     bridge._terms.closeAll()
     bridge.awake(False)
     bridge.nt.setEnabled(False)
