@@ -13,6 +13,8 @@ Item {
     readonly property bool busy: (p.h.note || "").slice(-3) === "..."
     readonly property bool old: p.parts.some(x => x.switchable && !x.version)
     implicitHeight: Math.max(card.implicitHeight, right.implicitHeight)
+    readonly property string name: p.h.name || ""
+    onNameChanged: card.again = false
     FleetCard { id: card; width: 300; height: p.implicitHeight; h: p.h; open: true }
     Rectangle { id: right; anchors { left: card.right; leftMargin: 8; right: parent.right } height: p.implicitHeight; implicitHeight: col.implicitHeight + 24
         color: T.panel; border.color: T.line; radius: 4
@@ -52,6 +54,10 @@ Item {
                     : "Switch downloads that version if the Pi does not have it and restarts this one container. The version it ran before stays on the Pi. A version marked “other messages” was built with different ROS messages than the rest and would not understand them." }
             RowLayout { Layout.fillWidth: true; Layout.topMargin: 10; spacing: 8
                 Btn { text: "Terminal"; onClicked: gcs.termOpen(p.h.name) }
+                Btn { text: "Desktop"; onClicked: gcs.deskOpen(p.h.name) }
+                ConfirmBtn { label: "Restart"; ask: "Restart the Pi?"; enabled: p.h.ms !== undefined && !p.busy; onConfirmed: gcs.fleetPower(p.h.name, "reboot", "") }
+                ConfirmBtn { label: "Shut down"; ask: "Shut the Pi down?"; enabled: p.h.ms !== undefined && !p.busy; onConfirmed: gcs.fleetPower(p.h.name, "poweroff", "") }
+                Btn { visible: !!p.h.ready; text: "Set up again"; enabled: p.h.ms !== undefined && !p.busy; onClicked: card.again = !card.again }
                 Btn { text: "Edit"; onClicked: p.edit() }
                 ConfirmBtn { label: "Remove from the list"; ask: "Remove " + (p.h.title || "") + "?"; onConfirmed: { gcs.fleetRemove(p.h.name); p.gone() } }
                 Label_ { Layout.fillWidth: true; color: T.faint; font.pixelSize: T.small; text: "Removing it here changes nothing on the Pi" } } } }

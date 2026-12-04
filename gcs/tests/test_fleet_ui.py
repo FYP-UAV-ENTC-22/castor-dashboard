@@ -83,6 +83,11 @@ def test_fleet_page(tmp_path, monkeypatch):
         QTest.mouseClick(w, Qt.LeftButton, Qt.NoModifier, at(i, x))
         spin()
 
+    def typ(text):
+        for c in text:
+            QTest.keyClick(w, c)
+        spin(.1)
+
     def sent():
         out = []
         while fl.poll(.2):
@@ -158,6 +163,50 @@ def test_fleet_page(tmp_path, monkeypatch):
         click(find("Connect", 0) if find("Connect", 0).y() > 100 else find("Connect", 1))
         click(find("Trust the new key"))
         assert [c for c in sent() if c[0] != "connect"] == [("trust", "raspberrypi", "SHA256:Zm9v")] and shown("3 of 5 Pis connected")
+        # restart and shut down: asked once more on the card, refused while the telemetry says armed
+        click(find("restart"))
+        assert sent() == [] and shown("restart it?")
+        click(find("restart it?"))
+        assert sent() == [("power", "drone1", "reboot", "")]
+        click(find("shut down", 1))
+        click(find("shut it down?"))
+        assert sent() == [("power", "drone2", "poweroff", "")]
+        s0, g.s = g.s, {"drones": {1: {"armed": True, "t": time.monotonic()}}}
+        g.fleetPower("drone1", "reboot", "")
+        assert sent() == [("note", "drone1", "Drone 1's flight controller is armed: not done", "bad")]
+        g.fleetPower("drone2", "reboot", "")
+        assert sent() == [("power", "drone2", "reboot", "")]
+        g.s = s0
+        # the Pi's password, when its sudo wants one
+        ask = snapshot(logs=[])
+        ask["hosts"][0]["powerAsk"] = "reboot"
+        fl.send(ask)
+        spin(.5)
+        shot("password")
+        pw = next(i for i in items() if i.property("placeholderText") == "Password" and i.isVisible())
+        assert pw.property("activeFocus")
+        typ("secret")
+        assert "secret" not in str(pw.property("displayText"))
+        QTest.keyClick(w, Qt.Key_Return)
+        spin()
+        assert sent() == [("power", "drone1", "reboot", "secret")] and pw.property("text") == ""
+        fl.send(snapshot(logs=[]))
+        spin()
+        # the desktop: the one connection goes to the Pi that was clicked last
+        g._desk.make = lambda h: ["sleep", "60"]
+        click(find("desktop", 1))
+        assert w.property("page") == 6 and g._desk.name == "drone2" and shown("Drone 2: Connecting") and g._desk.go.is_set()
+        shot("desktop")
+        w.setProperty("page", 3)
+        spin()
+        assert not g._desk.go.is_set()                                                # nothing is asked for now
+        g._desk.close()
+        w.setProperty("page", 7)
+        spin()
+        assert any("QGroundControl" in str(i.property("text")) for i in items()) and g._qgc.state_ == "none"
+        shot("qgc")
+        w.setProperty("page", 3)
+        spin()
         # a click on a card, also on its text, opens that Pi alone
         click(find("Drone 2"))
         assert g.fleetSel == "drone2" and shown("Also stored on the Pi") and not shown("Drone 1") and not shown("Team keys")
@@ -179,6 +228,17 @@ def test_fleet_page(tmp_path, monkeypatch):
         click(find("Delete"))
         click(find("Delete it?"))
         assert sent() == [("delete_image", "drone2", "sha256:bb")]
+        click(find("Restart"))
+        click(find("Restart the Pi?"))
+        click(find("Shut down"))
+        click(find("Shut the Pi down?"))
+        assert sent() == [("power", "drone2", "reboot", ""), ("power", "drone2", "poweroff", "")]
+        click(find("Set up again"))
+        spin()
+        shot("setup_again")
+        typ("pw")
+        click(find("Set up"))
+        assert sent() == [("setup", "drone2", "pw", False)] and not shown("Set up")
         click(find("Edit"))
         shot("form")
         assert shown("Edit drone2")

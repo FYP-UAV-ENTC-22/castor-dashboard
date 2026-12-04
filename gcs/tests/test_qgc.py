@@ -14,8 +14,8 @@ def sent(m, v1=False):
     return mav.MAVLink(None).parse_buffer(m.pack(mav.MAVLink(None, 255, 190), force_mavlink1=v1))[0]
 
 
-def cmd(n, target=1, p1=0):
-    return sent(mav.MAVLink_command_long_message(target, 1, n, 0, p1, 0, 0, 0, 0, 0, 0))
+def cmd(n, target=1, p1=0, *more):
+    return sent(mav.MAVLink_command_long_message(target, 1, n, 0, p1, *more, *[0] * (6 - len(more))))
 
 
 def pset(name, v=1.0, target=1):
@@ -48,8 +48,9 @@ def test_nothing_that_moves_a_drone_passes():
     for n in mav.enums["MAV_CMD"]:
         if n in qgc.ASKS or n > 65535:
             continue
-        for level in (0, 1, 2):
-            assert not qgc.judge(cmd(n), level, DR, 102)[0], n
+        for level in (0, 1, 2, 3):
+            for p1 in (0, 1, 2, 3):
+                assert not qgc.judge(cmd(n, 1, p1), level, DR, 102)[0] or (level == 3 and (n, p1) in ((241, 0), (241, 1), (246, 1))), n
             assert not qgc.judge(sent(mav.MAVLink_command_int_message(1, 1, 0, n, 0, 0, 0, 0, 0, 0, 0, 0, 0)), level, DR, 102)[0], n
     for n in qgc.ASKS:
         assert not qgc.judge(sent(mav.MAVLink_command_int_message(1, 1, 0, n, 0, 0, 0, 0, 0, 0, 0, 0, 0)), 2, DR, 102)[0]
@@ -58,9 +59,27 @@ def test_nothing_that_moves_a_drone_passes():
         m = c.__new__(c)
         mav.MAVLink_message.__init__(m, c.id, c.msgname)
         m.target_system, m.command, m.param_id, m.param_index, m.param_type, m._msgbuf = 1, mav.MAV_CMD_COMPONENT_ARM_DISARM, "X", -1, 9, b"\xfe\x17" + bytes(40)
-        if qgc.judge(m, qgc.PARAMS, DR, 102)[0]:
+        for i in range(1, 8):
+            setattr(m, f"param{i}", 0)
+        if qgc.judge(m, qgc.CARE, DR, 102)[0]:
             passed.add(c.msgname)
     assert passed == qgc.READS | {"PARAM_SET"}
+
+
+def test_calibration_and_restart():
+    """Only at the highest level, only what moves nothing, and only on a drone that says it is disarmed."""
+    cal, boot = mav.MAV_CMD_PREFLIGHT_CALIBRATION, mav.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN
+    judge = lambda level, *c: qgc.judge(cmd(*c), level, DR, 102)
+    for c, says in (((cal, 1, 1), "calibration"), ((cal, 1, 0, 1), "calibration"), ((cal, 1, 0, 0, 0, 0, 1), "calibration"), ((cal, 1, 0, 0, 0, 0, 4), "calibration"),
+                    ((cal, 1), "calibration"), ((boot, 1, 1), "restart")):                  # all zeros: stop the calibration
+        assert judge(qgc.CARE, *c) == (True, says) and judge(qgc.PARAMS, *c) == (False, says + " refused"), c
+        for target in (2, 3, 4):                                                            # armed, never heard, silent for long
+            ok, why = judge(qgc.CARE, c[0], target, *c[2:])
+            assert not ok and why.startswith(says + " refused, "), why
+    # ArduCopter's compassmot, which runs the motors; the motor controllers, with the last field; by temperature; the bootloader; shut down; only the camera or the computer
+    for c in ((cal, 1, 0, 0, 0, 0, 0, 1), (cal, 1, 1, 0, 0, 0, 0, 1), (cal, 1, 0, 0, 0, 0, 0, 0, 1), (cal, 1, 1, 0, 0, 0, 0, 0, 1), (cal, 1, 3), (cal, 1, 0, 0, 0, 0, 3), (boot, 1, 3), (boot, 1, 2), (boot, 1, 0), (boot, 1, 1, 1),
+              (boot, 1, 1, 0, 0, 0, 0, 20190226)):
+        assert not judge(qgc.CARE, *c)[0], c
 
 
 def test_refusals_are_answered():
@@ -250,3 +269,23 @@ def test_setup_page(tmp_path, monkeypatch):
         assert not [x for x in w.warnings if ".qml" in x], w.warnings
     finally:
         w.close()
+
+
+def test_settings_of_the_one_in_the_window(tmp_path):
+    """It never takes the dashboard's radio or another serial adapter, whatever its own settings say; the rest is the person's."""
+    from PySide6.QtCore import QSettings
+    from swarmgcs import qgcwin
+    ini = lambda: QSettings(os.path.join(tmp_path, qgcwin.INI), QSettings.IniFormat)
+    qgcwin.settings(str(tmp_path), 14550, (1000, 600))
+    s = ini()
+    assert s.value("AutoConnect/autoConnectSiKRadio", type=bool) is False and s.value("AutoConnect/autoConnectRTKGPS", type=bool) is False
+    assert s.value("AutoConnect/autoConnectUDP", type=bool) is True and s.value("AutoConnect/udpListenPort", type=int) == 14550
+    assert s.value("AutoConnect/autoConnectPixhawk", type=bool) is True and s.value("MainWindowState/width", type=int) == 1000
+    for k, v in (("AutoConnect/autoConnectSiKRadio", True), ("AutoConnect/autoConnectPixhawk", False), ("audioMuted", False), ("mine", "kept")):
+        s.setValue(k, v)
+    s.sync()
+    del s
+    qgcwin.settings(str(tmp_path), 14551)
+    s = ini()
+    assert s.value("AutoConnect/autoConnectSiKRadio", type=bool) is False and s.value("AutoConnect/udpListenPort", type=int) == 14551
+    assert s.value("AutoConnect/autoConnectPixhawk", type=bool) is False and s.value("audioMuted", type=bool) is False and s.value("mine") == "kept"

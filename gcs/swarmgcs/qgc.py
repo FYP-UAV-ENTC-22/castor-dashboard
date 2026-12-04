@@ -2,7 +2,7 @@
 
 The link process copies all telemetry to QGroundControl by UDP. Its answers come back on the same
 socket and end here. A short list of messages passes, depending on what Setup allows; everything
-else, so every way to arm, move or restart a drone, is refused and QGroundControl is told so. What
+else, so every way to arm or move a drone, is refused and QGroundControl is told so. What
 it asks about all parameters is answered from the dashboard's copy (params.py), not by the drone.
 """
 import struct
@@ -10,12 +10,16 @@ import struct
 from . import params
 from .px4 import mav
 
-LOOK, ASK, PARAMS = 0, 1, 2         # config "qgc": nothing passes | it may ask | and change parameters
+LOOK, ASK, PARAMS, CARE = 0, 1, 2, 3        # config "qgc": nothing passes | it may ask | and change parameters | and calibrate and restart
 READS = {"PARAM_REQUEST_READ", "MISSION_REQUEST_LIST", "MISSION_REQUEST_INT", "MISSION_REQUEST", "MISSION_ACK"}
 ASKS = {mav.MAV_CMD_REQUEST_MESSAGE, mav.MAV_CMD_GET_HOME_POSITION, mav.MAV_CMD_REQUEST_PROTOCOL_VERSION, mav.MAV_CMD_REQUEST_AUTOPILOT_CAPABILITIES}
 NAMES = {mav.MAV_CMD_COMPONENT_ARM_DISARM: "arm or disarm", mav.MAV_CMD_DO_SET_MODE: "flight mode", mav.MAV_CMD_NAV_TAKEOFF: "take-off",
          mav.MAV_CMD_NAV_LAND: "land", mav.MAV_CMD_DO_REPOSITION: "go to", mav.MAV_CMD_MISSION_START: "start mission",
          mav.MAV_CMD_PREFLIGHT_CALIBRATION: "calibration", mav.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN: "restart", mav.MAV_CMD_ACTUATOR_TEST: "motor test"}
+# what may be calibrated, per field of MAV_CMD_PREFLIGHT_CALIBRATION: gyroscope, compass, barometer, remote control, accelerometer.
+# The last two run motors: in ArduCopter (drone 4) the sixth starts compassmot, for PX4 it is the airspeed sensor, which no
+# drone here has; the seventh is for the motor controllers.
+CALIBRATE = ({0, 1}, {0, 1}, {0, 1}, {0, 1, 2}, {0, 1, 2, 4}, {0}, {0})
 SILENT = {mav.MAV_CMD_SET_MESSAGE_INTERVAL}         # it asks for these by itself
 
 
@@ -45,11 +49,24 @@ def judge(m, level, drones, t):
     if ty in ("COMMAND_LONG", "COMMAND_INT"):
         if ty == "COMMAND_LONG" and m.command in ASKS:
             return True, ""
+        if level >= CARE and ty == "COMMAND_LONG" and harmless(m):
+            what = NAMES[m.command]
+            if d["armed"] is not False or t - d["t"] > 5:
+                return False, f"{what} refused, " + ("the drone is armed" if d["armed"] else "no data from the drone")
+            return True, what
         e = mav.enums["MAV_CMD"].get(m.command)
         return False, "" if m.command in SILENT else NAMES.get(m.command, e.name[8:].lower().replace("_", " ") if e else f"command {m.command}") + " refused"
     if ty in ("MISSION_COUNT", "MISSION_CLEAR_ALL", "MISSION_SET_CURRENT"):
         return False, "mission change refused"
     return False, "flight mode refused" if ty == "SET_MODE" else ""
+
+
+def harmless(m):
+    """A calibration that moves nothing, or a plain restart of the flight controller (not into its bootloader)."""
+    p = [getattr(m, f"param{i}") for i in range(1, 8)]
+    if m.command == mav.MAV_CMD_PREFLIGHT_CALIBRATION:
+        return all(x in ok for x, ok in zip(p, CALIBRATE))
+    return m.command == mav.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN and p[0] == 1 and not any(p[1:6])
 
 
 def refusal(m, seq):

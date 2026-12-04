@@ -25,6 +25,12 @@ fi
 if [ "$gid" != 0 ] && [ -w /etc/group ] && ! getent group "$gid" >/dev/null; then
     echo "$name:x:$gid:" >> /etc/group
 fi
+# The launcher gives the groups as numbers. QGroundControl looks for its user's name in /etc/group and
+# says that the serial ports are closed to it if it is not there.
+if [ -w /etc/group ] && id -G | tr ' ' '\n' | grep -qx "$(getent group dialout | cut -d: -f3)" && ! getent group dialout | grep -qw -- "$name"; then
+    sed -E "s/^(dialout:[^:]*:[^:]*:)(.+)$/\1\2,$name/; s/^(dialout:[^:]*:[^:]*:)$/\1$name/" /etc/group > "/tmp/group.$$"
+    cat "/tmp/group.$$" > /etc/group && rm -f "/tmp/group.$$"
+fi
 
 # Qt wants a private runtime directory.
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-$(id -u)}"

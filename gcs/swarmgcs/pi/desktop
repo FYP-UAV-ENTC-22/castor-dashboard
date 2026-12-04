@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""The Pi's desktop over an SSH connection (the dashboard's Desktop page, vnc.py).
+
+Starts a VNC server on the desktop this login is logged in to, for as long as the connection
+lives, and passes its bytes through stdin and stdout. The server listens on a socket in a folder only this
+user can open, so nothing is reachable from the network and no VNC password is needed: whoever
+gets here could log in anyway. Nothing is installed, and a screen that took another size meanwhile
+(only one without a monitor does) gets its own back.
+
+    Wayland with labwc, wayfire or sway (Raspberry Pi OS): wayvnc
+    X11 (Ubuntu with WaylandEnable=false in /etc/gdm3/custom.conf): x11vnc
+
+First one line of JSON: {"ok": true, "server": "wayvnc", "screen": "labwc"}, or {"ok": false, "why": ...}.
+"""
+import glob
+import json
+import os
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+UID = os.getuid()
+RUN = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{UID}"
+
+
+def running():
+    """{name: pid} of this user's processes."""
+    out = {}
+    for p in glob.glob("/proc/[0-9]*/comm"):
+        try:
+            if os.stat(p).st_uid == UID:
+                out[open(p).read().strip()] = int(p.split("/")[2])
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def answers(path):
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def env_of(pid):
+    try:
+        return dict(x.split("=", 1) for x in open(f"/proc/{pid}/environ").read().split("\0") if "=" in x)
+    except OSError:
+        return {}
+
+
+def plan(d):
+    """(server, screen, command, its environment) or (None, why, None, None)."""
+    ps, env = running(), dict(os.environ, XDG_RUNTIME_DIR=RUN)
+    wm = next((n for n in ("labwc", "wayfire", "sway") if n in ps), "")
+    if wm:
+        sock = next((s for s in sorted(glob.glob(RUN + "/wayland-*")) if not s.endswith(".lock") and answers(s)), "")
+        if not sock:
+            return None, f"{wm} runs, but its screen does not answer", None, None
+        if not shutil.which("wayvnc"):
+            return None, "wayvnc is missing on the Pi: press Set up again in its view on the Fleet page, while it has internet", None, None
+        env["WAYLAND_DISPLAY"] = os.path.basename(sock)
+        with open(d + "/config", "w") as f:         # else it reads the one of the Pi's own VNC service
+            f.write("enable_auth=false\n")
+        return "wayvnc", wm, ["wayvnc", "-C", d + "/config", "-S", d + "/ctl", "-f", "25", "-u", d + "/vnc"], env
+    if "gnome-shell" in ps or "gnome-session-b" in ps or any(n.startswith(("Xorg", "xfce4-session", "lxsession", "openbox")) for n in ps):
+        e = env_of(ps.get("gnome-shell") or ps.get("gnome-session-b") or next(v for k, v in ps.items() if k.startswith(("Xorg", "xfce4-session", "lxsession", "openbox"))))
+        if e.get("XDG_SESSION_TYPE") == "wayland" or ("gnome-shell" in ps and e.get("WAYLAND_DISPLAY")):
+            return None, "this desktop (GNOME on Wayland) cannot be shown: it needs WaylandEnable=false in /etc/gdm3/custom.conf and x11vnc", None, None
+        if not shutil.which("x11vnc"):
+            return None, "x11vnc is missing on the Pi: press Set up again in its view on the Fleet page, while it has internet", None, None
+        env["DISPLAY"] = e.get("DISPLAY") or ":0"
+        auth = e.get("XAUTHORITY") or next((p for p in (f"{RUN}/gdm/Xauthority", os.path.expanduser("~/.Xauthority")) if os.path.exists(p)), "")
+        return "x11vnc", "X11", ["x11vnc", "-q", "-norc", "-display", env["DISPLAY"], "-nopw", "-shared", "-repeat", "-nosel", "-rfbport", "0", "-rfbportv6", "0",
+                                 "-unixsock", d + "/vnc"] + (["-auth", auth] if auth else []), env
+    return None, "nobody is logged in to a desktop on this Pi", None, None
+
+
+def sizes(env):
+    """{name: size} of the screens without a monitor."""
+    out, name = {}, ""
+    try:
+        text = subprocess.run(["wlr-randr"], env=env, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return out
+    for line in text.splitlines():
+        if line[:1].strip():
+            name = line.split()[0]
+        elif "current" in line and name.startswith(("NOOP", "HEADLESS")):
+            out[name] = line.split()[0]
+    return out
+
+
+def say(**k):
+    os.write(1, (json.dumps(k) + "\n").encode())
+
+
+def main():
+    d = tempfile.mkdtemp(prefix="castor-desktop-", dir=RUN if os.path.isdir(RUN) else None)        # 0700
+    p = s = None
+    size, env = {}, {}
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, lambda *a: sys.exit(0))
+    try:
+        server, what, cmd, env = plan(d)
+        if not server:
+            return say(ok=False, why=what)
+        size = sizes(env) if server == "wayvnc" else {}
+        log = open(d + "/log", "w+")
+        p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        end = time.monotonic() + 15
+        while time.monotonic() < end and p.poll() is None:
+            s = socket.socket(socket.AF_UNIX)
+            try:
+                s.connect(d + "/vnc")
+                break
+            except OSError:
+                s.close()
+                s = None
+                time.sleep(.1)
+        if not s:
+            log.seek(0)
+            return say(ok=False, why=f"{server} did not start: " + ((log.read().strip().splitlines() or ["no message"])[-1])[:200])
+        say(ok=True, server=server, screen=what)
+        while True:
+            r = select.select([0, s], [], [])[0]
+            if 0 in r:
+                b = os.read(0, 65536)
+                if not b:
+                    break
+                s.sendall(b)
+            if s in r:
+                b = s.recv(65536)
+                if not b:
+                    break
+                while b:
+                    b = b[os.write(1, b):]
+    except (OSError, KeyboardInterrupt):
+        pass                                # the connection is gone
+    finally:
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            signal.signal(sig, signal.SIG_IGN)
+        if s:
+            s.close()
+        if p and p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        shutil.rmtree(d, ignore_errors=True)
+        for name, now in sizes(env).items() if size else ():
+            if now != size.get(name, now):
+                subprocess.run(["wlr-randr", "--output", name, "--custom-mode", size[name]], env=env, capture_output=True, timeout=5)
+
+
+main()
