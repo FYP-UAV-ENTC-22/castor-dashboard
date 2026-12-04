@@ -60,3 +60,4 @@ def test_base_position_roundtrip():
 
 def test_modes():
     assert mode_name(3 << 16) == "Position" and mode_name(4 << 16 | 5 << 24) == "Return" and mode_name(6 << 16) == "Offboard"
+    assert mode_name(0, 3) == "Stabilize" and mode_name(5, 3) == "Loiter" and mode_name(16, 3) == "PosHold" and mode_name(99, 3) == "Mode 99"

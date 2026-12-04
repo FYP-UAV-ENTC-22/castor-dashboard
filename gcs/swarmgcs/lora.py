@@ -1,0 +1,215 @@
+"""The LoRa link to the payload, for the control panel.
+
+The payload's ESP32-S3 (the castor-wifi access point, which streams the payload's pose to every
+drone) sends once a second, over LoRa, how each drone's pose link is doing. A second ESP32-S3 +
+Wio-SX1262 on this laptop's USB (firmware/lora_ground) receives it and passes every packet on as a
+text line; this module finds that receiver, reads it in a thread and decodes the frames.
+
+Receiver lines:  "ALIVE castor-lora-ground rx=.. crc=.. tx=.."  every 2 s (how the port is found)
+                 "PKT <rssi dBm> <snr dB> <hex>"                 every packet with a good CRC
+
+Status frame v1, little endian (payload ESP: main/lora_link.cpp):
+  0 u8 0xCA, 1 u8 version 1, 2 u16 seq, 4 u8 flags, 5 u8 n,
+  flags: bit0 poses going out, bit1 ESP time real (laptop/GPS), bit2 flight controller heard,
+         bit3 test pose instead of the FC, bit4 stream switched on, bit5 FC armed, bit6 time from GPS
+  then n x 12 bytes: u8 drone number, u8 flags (bit0 on castor-wifi, bit1 stream session open,
+  bit2 drone's report fresh, bit3 delay valid), i8 Wi-Fi RSSI [dBm], u8 poses in the last second,
+  u16 delay median, u16 p99, u16 max [0.1 ms, 0xFFFF none], u16 time since the newest pose [ms].
+Nothing is sent to the payload yet (stream on/off comes later, as "TX <hex>" to the receiver).
+"""
+
+import struct
+import threading
+import time
+
+import serial
+from serial.tools import list_ports
+
+MAGIC, VERSION = 0xCA, 1
+ESPRESSIF = 0x303A
+ALIVE = "ALIVE castor-lora-ground"
+STALE = 5.0             # s without a frame: the payload is not heard
+PROBE = 5.0             # s to wait for the ALIVE line on a port before leaving it alone
+RATE_LOW = 50           # poses/s under which a drone's link is shown as poor (the policy runs at 50 Hz)
+P99_WARN, MAX_WARN = 20.0, 100.0    # ms
+
+
+def decode(data: bytes):
+    """A status frame as a dict, or None if it is not one."""
+    if len(data) < 6 or data[0] != MAGIC or data[1] != VERSION:
+        return None
+    seq, flags, n = struct.unpack_from("<HBB", data, 2)
+    if len(data) < 6 + 12 * n:
+        return None
+    drones = []
+    for i in range(n):
+        num, f, rssi, rate, p50, p99, mx, since = struct.unpack_from("<BBbBHHHH", data, 6 + 12 * i)
+        ms = lambda v: None if v == 0xFFFF else v / 10
+        drones.append({"num": num, "wifi": bool(f & 1), "session": bool(f & 2), "report": bool(f & 4),
+                       "rssi": rssi if f & 1 else None, "rate": rate if f & 4 else None,
+                       "p50": ms(p50) if f & 8 else None, "p99": ms(p99) if f & 8 else None,
+                       "max": ms(mx) if f & 8 else None, "since": None if since == 0xFFFF else since})
+    return {"seq": seq, "stream": bool(flags & 1), "time_real": bool(flags & 2), "fc": bool(flags & 4),
+            "test": bool(flags & 8), "enabled": bool(flags & 16), "armed": bool(flags & 32), "gps_time": bool(flags & 64),
+            "drones": drones}
+
+
+def stream_text(f):
+    """What the pose stream is doing, in a few words."""
+    if not f["enabled"]:
+        return "Off"
+    if f["stream"]:
+        return "On, test pose" if f["test"] else "On"
+    if not f["test"] and not f["fc"]:
+        return "No flight controller"
+    if not f["test"]:
+        return "Waiting for the flight controller's position (GPS)"
+    return "Not sending"
+
+
+def parse_line(line: str):
+    """("alive", None) / ("pkt", (rssi, snr, bytes)) / (None, None)."""
+    if line.startswith(ALIVE):
+        return "alive", None
+    if line.startswith("PKT "):
+        try:
+            _, rssi, snr, hx = line.split()
+            return "pkt", (float(rssi), float(snr), bytes.fromhex(hx))
+        except ValueError:
+            pass
+    return None, None
+
+
+def drone_row(d, stream, names, idle="Stream off"):
+    """What the panel shows for one drone."""
+    name = names[d["num"] - 1] if 1 <= d["num"] <= len(names) else f"Drone {d['num']}"
+    fmt = lambda v, u: "--" if v is None else (f"{v:.1f} {u}" if v < 100 else f"{v:.0f} {u}")
+    if not d["wifi"]:
+        state, link = "bad", "Not on castor-wifi"
+    elif not stream:
+        state, link = "off", idle
+    elif not d["session"]:
+        state, link = "warn", "No stream session"
+    elif not d["report"]:
+        state, link = "warn", "No report from the drone"
+    elif (d["rate"] or 0) < RATE_LOW:
+        state, link = "warn", "Few poses"
+    else:
+        state, link = "good", "Connected"
+    return {"num": d["num"], "name": name, "state": state, "link": link,
+            "wifi": "" if d["rssi"] is None else f"{d['rssi']} dBm",
+            "rate": "--" if d["rate"] is None else f"{d['rate']} Hz",
+            "rateS": "warn" if d["rate"] is not None and stream and d["rate"] < RATE_LOW else "",
+            "p50": fmt(d["p50"], "ms"), "p99": fmt(d["p99"], "ms"), "max": fmt(d["max"], "ms"),
+            "p99S": "warn" if (d["p99"] or 0) > P99_WARN else "", "maxS": "warn" if (d["max"] or 0) > MAX_WARN else "",
+            "last": "--" if d["since"] is None else f"{d['since']} ms"}
+
+
+class LoraLink(threading.Thread):
+    """Finds the ground receiver (or uses the configured port) and keeps the newest frame."""
+
+    def __init__(self, port_of=lambda: "auto"):
+        super().__init__(name="lora", daemon=True)
+        self.port_of = port_of          # "auto" or a device path, read again on every search
+        self.lock = threading.Lock()
+        self.quit = threading.Event()
+        self.port, self.alive_t, self.frame, self.frame_t, self.rssi, self.snr = "", 0.0, None, 0.0, None, None
+        self.ignored = set()            # (device, serial number) that did not answer as a receiver
+
+    def stop(self):
+        self.quit.set()
+
+    def candidates(self):
+        want = self.port_of() or "auto"
+        if want != "auto":
+            return [want]
+        out = []
+        for p in list_ports.comports():
+            key = (p.device, p.serial_number)
+            if p.vid == ESPRESSIF and "ttyACM" in p.device and key not in self.ignored:
+                out.append(p.device)
+        present = {(p.device, p.serial_number) for p in list_ports.comports()}
+        self.ignored &= present         # unplugged: try it again when it comes back
+        return sorted(out)
+
+    def run(self):
+        from .link import port_holder
+        while not self.quit.is_set():
+            for dev in self.candidates():
+                if self.quit.is_set():
+                    return
+                if self.port_of() in ("", "auto") and port_holder(dev):
+                    continue            # someone else's (a console on the payload ESP, ...)
+                self.read(dev)
+            self.quit.wait(2)
+
+    def read(self, dev):
+        s = serial.Serial()
+        s.port, s.baudrate, s.timeout = dev, 115200, 0.5
+        s.dtr = s.rts = False           # opening must not reset an ESP32
+        try:
+            s.open()
+        except (serial.SerialException, OSError):
+            return
+        opened, buf, known = time.time(), b"", False
+        try:
+            while not self.quit.is_set():
+                try:
+                    chunk = s.read(512)
+                except (serial.SerialException, OSError):
+                    break
+                buf += chunk
+                *lines, buf = buf.split(b"\n")
+                for raw in lines:
+                    kind, val = parse_line(raw.decode(errors="replace").strip())
+                    if kind is None:
+                        continue
+                    known = True
+                    with self.lock:
+                        self.port = dev
+                        self.alive_t = time.time()
+                        if kind == "pkt":
+                            f = decode(val[2])
+                            if f is not None:
+                                self.frame, self.frame_t, self.rssi, self.snr = f, time.time(), val[0], val[1]
+                if not known and time.time() - opened > PROBE:
+                    if self.port_of() in ("", "auto"):
+                        self.ignored.add((dev, next((p.serial_number for p in list_ports.comports() if p.device == dev), None)))
+                    return
+                if known and time.time() - self.alive_t > PROBE:
+                    break               # receiver went quiet: look for it again
+        finally:
+            s.close()
+            with self.lock:
+                if self.port == dev:
+                    self.port = ""
+
+    def view(self, names, now=None):
+        """The control panel's status: receiver, payload, and one row per drone."""
+        now = time.time() if now is None else now
+        with self.lock:
+            port, alive_t, f, ft, rssi, snr = self.port, self.alive_t, self.frame, self.frame_t, self.rssi, self.snr
+        rx = port and now - alive_t < PROBE
+        age = now - ft if f else None
+        heard = age is not None and age < STALE
+        if not rx:
+            state, text = "off", "No LoRa receiver on this laptop"
+        elif f is None:
+            state, text = "warn", "Receiver ready, payload not heard yet"
+        elif not heard:
+            state, text = "bad", f"Payload not heard for {age:.0f} s"
+        else:
+            state, text = "good", "Payload heard"
+        st = stream_text(f) if f else ""
+        idle = "No poses: " + st[0].lower() + st[1:] if st not in ("Off", "") else "Stream off"
+        rows = [drone_row(d, f["stream"], names, idle) for d in f["drones"]] if f else []
+        if f and not heard:
+            for r in rows:
+                r["state"] = "off"      # old values, shown greyed
+        return {"state": state, "text": text, "port": port.replace("/dev/", "") if rx else "",
+                "age": "" if age is None else (f"{age:.1f} s ago" if age < 60 else f"{age / 60:.0f} min ago"),
+                "signal": "" if rssi is None else f"{rssi:.0f} dBm, SNR {snr:.1f} dB",
+                "stream": st,
+                "fc": "" if f is None else ("Armed" if f["armed"] else "Disarmed") if f["fc"] else "Not heard",
+                "time": "" if f is None else ("GPS" if f["gps_time"] else "Real" if f["time_real"] else "ESP's own clock"),
+                "drones": rows}

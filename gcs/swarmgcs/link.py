@@ -503,7 +503,7 @@ class Link:
             d["rate"] = sum(x[3] for x in h) / max(1.0, t - h[0][0])
             d["t"] = t
             if ty == "HEARTBEAT" and comp == 1:
-                d["mode"], d["status"] = mode_name(m.custom_mode), m.system_status
+                d["mode"], d["status"] = mode_name(m.custom_mode, m.autopilot), m.system_status
                 armed = bool(m.base_mode & 128)
                 if d["armed"] is not None and armed != d["armed"]:
                     say = (6, "Armed" if armed else "Disarmed")

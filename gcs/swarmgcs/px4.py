@@ -73,7 +73,17 @@ FIX = {0: "No GPS", 1: "No fix", 2: "2D", 3: "3D", 4: "DGPS", 5: "RTK Float", 6:
 LANDED = {0: "--", 1: "On ground", 2: "In air", 3: "Takeoff", 4: "Landing"}
 
 
-def mode_name(custom_mode):
+# ArduCopter (drone 4, the payload carrier): custom_mode is the mode number itself.
+COPTER = {0: "Stabilize", 1: "Acro", 2: "Alt Hold", 3: "Auto", 4: "Guided", 5: "Loiter", 6: "RTL", 7: "Circle",
+          9: "Land", 11: "Drift", 13: "Sport", 14: "Flip", 15: "AutoTune", 16: "PosHold", 17: "Brake", 18: "Throw",
+          19: "Avoid ADSB", 20: "Guided NoGPS", 21: "Smart RTL", 22: "FlowHold", 23: "Follow", 24: "ZigZag",
+          25: "SystemID", 26: "Autorotate", 27: "Auto RTL", 28: "Turtle"}
+ARDUPILOT = 3       # MAV_AUTOPILOT_ARDUPILOTMEGA
+
+
+def mode_name(custom_mode, autopilot=12):
+    if autopilot == ARDUPILOT:
+        return COPTER.get(custom_mode, f"Mode {custom_mode}")
     main, sub = (custom_mode >> 16) & 0xFF, (custom_mode >> 24) & 0xFF
     if main == 4:
         return f"External {sub - 10}" if 11 <= sub <= 18 else AUTO.get(sub, f"Auto {sub}")
