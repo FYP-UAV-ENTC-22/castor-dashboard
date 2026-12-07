@@ -855,7 +855,8 @@ class Fleet:
             return self.set_note(name, "Set up failed: see the log", "bad")
         uart = h.get("role", "drone") == "drone" and hw == "rpi5"     # the FC's TELEM port on GPIO 14/15
         run = (f"sudo -S -p '' bash {d}/setup --user {shlex.quote(h['user'])} --dir {d}"
-               f"{' --replace-robot' if replace else ''}{' --uart' if uart else ''} 2>&1; rc=$?; rm -rf {d}; echo setup-exit=$rc")
+               f"{' --replace-robot' if replace else ''}{' --uart' if uart else ''}"
+               f"{' --payload-time' if h.get('role', 'drone') == 'drone' else ''} 2>&1; rc=$?; rm -rf {d}; echo setup-exit=$rc")
         p = subprocess.Popen(ssh_cmd(h, run), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, errors="replace")
         try:

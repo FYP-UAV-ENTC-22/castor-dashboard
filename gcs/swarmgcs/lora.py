@@ -60,7 +60,8 @@ def decode(data: bytes):
         d = {"num": num, "wifi": bool(f & 1), "session": bool(f & 2), "report": bool(f & 4),
              "rssi": rssi if f & 1 else None, "rate": rate if f & 4 else None,
              "p50": ms(p50) if f & 8 else None, "p99": ms(p99) if f & 8 else None,
-             "max": ms(mx) if f & 8 else None, "since": None if since == 0xFFFF else since, "raptor": None}
+             "max": ms(mx) if f & 8 else None, "since": None if since == 0xFFFF else since, "raptor": None,
+             "behind": bool(f & 32)}
         if v2 and f & 16:
             st, why, laps = struct.unpack_from("<BBB", data, o + 12)
             d["raptor"] = {"state": st, "reason": why, "laps": laps}
@@ -152,14 +153,19 @@ def drone_row(d, stream, names, idle="Stream off"):
         state, link = "warn", "No report from the drone"
     elif (d["rate"] or 0) < RATE_LOW:
         state, link = "warn", "Few poses"
+    elif d.get("behind"):
+        # the drone measured negative delays: its clock is behind the ESP's (usually for a minute
+        # after the ESP's clock stepped); its delays mean nothing until it has caught up
+        state, link = "warn", "Clock behind the ESP"
     else:
         state, link = "good", "Connected"
+    unsynced = state == "warn" and link.startswith("Clock")
     return {"num": d["num"], "name": name, "state": state, "link": link,
             "wifi": "" if d["rssi"] is None else f"{d['rssi']} dBm",
             "rate": "--" if d["rate"] is None else f"{d['rate']} Hz",
             "rateS": "warn" if d["rate"] is not None and stream and d["rate"] < RATE_LOW else "",
-            "p50": fmt(d["p50"], "ms"), "p99": fmt(d["p99"], "ms"), "max": fmt(d["max"], "ms"),
-            "p99S": "warn" if (d["p99"] or 0) > P99_WARN else "", "maxS": "warn" if (d["max"] or 0) > MAX_WARN else "",
+            "p50": fmt(d["p50"], "ms"), "p99": "clock?" if unsynced else fmt(d["p99"], "ms"), "max": fmt(d["max"], "ms"),
+            "p99S": "warn" if unsynced or (d["p99"] or 0) > P99_WARN else "", "maxS": "warn" if (d["max"] or 0) > MAX_WARN else "",
             "last": "--" if d["since"] is None else f"{d['since']} ms"}
 
 
@@ -265,7 +271,7 @@ class LoraLink(threading.Thread):
                     self.port = ""
 
     LOG_COLS = ("time,seq,lora_rssi_dbm,lora_snr_db,stream,fc_heard,fc_armed,esp_time,drone,on_wifi,wifi_rssi_dbm,"
-                "session,report,poses_hz,delay_p50_ms,delay_p99_ms,delay_max_ms,since_last_ms,raptor_state,raptor_reason,raptor_laps")
+                "session,report,poses_hz,delay_p50_ms,delay_p99_ms,delay_max_ms,since_last_ms,raptor_state,raptor_reason,raptor_laps,clock_behind")
 
     def log(self, f, rssi, snr):
         """One line per drone for every status frame (the payload sends one a second). The file is
@@ -285,12 +291,13 @@ class LoraLink(threading.Thread):
             for d in f["drones"] or [None]:
                 head = f"{t},{f['seq']},{rssi:.1f},{snr:.1f},{int(f['stream'])},{int(f['fc'])},{int(f['armed'])},{esp}"
                 if d is None:
-                    self.log_file.write(head + "," * 13 + "\n")
+                    self.log_file.write(head + "," * 14 + "\n")
                     continue
                 r = d.get("raptor") or {}
                 self.log_file.write(",".join([head, str(d["num"]), str(int(d["wifi"])), v(d["rssi"]), str(int(d["session"])),
                                               str(int(d["report"])), v(d["rate"]), v(d["p50"]), v(d["p99"]), v(d["max"]),
-                                              v(d["since"]), v(r.get("state")), v(r.get("reason")), v(r.get("laps"))]) + "\n")
+                                              v(d["since"]), v(r.get("state")), v(r.get("reason")), v(r.get("laps")),
+                                              str(int(d.get("behind", False)))]) + "\n")
         except OSError:
             self.log_file = None
             self.log_dir = lambda: ""

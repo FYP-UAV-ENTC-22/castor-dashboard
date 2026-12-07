@@ -44,7 +44,7 @@ def test_decode_and_rows():
     assert f["seq"] == 7 and f["stream"] and f["time_real"] and len(f["drones"]) == 3
     d1, d2, d3 = f["drones"]
     assert d1 == {"num": 1, "wifi": True, "session": True, "report": True, "rssi": -52, "rate": 71,
-                  "p50": 1.6, "p99": 9.5, "max": 27.7, "since": 5, "raptor": None}
+                  "p50": 1.6, "p99": 9.5, "max": 27.7, "since": 5, "raptor": None, "behind": False}
     assert d3["rssi"] is None and d3["since"] is None and d3["p99"] is None
     r1, r2, r3 = (lora.drone_row(d, True, NAMES) for d in f["drones"])
     assert (r1["state"], r1["link"], r1["rate"], r1["p99"], r1["max"], r1["wifi"]) == ("good", "Connected", "71 Hz", "9.5 ms", "27.7 ms", "-52 dBm")
@@ -232,3 +232,16 @@ def test_control_page(tmp_path, monkeypatch):
         assert not [x for x in warnings if "Control.qml" in x], warnings
     finally:
         g.lora.stop(); os.close(m)
+
+
+def test_clock_not_synced():
+    d = {"num": 1, "wifi": True, "rssi": -60, "session": True, "report": True, "rate": 70,
+         "p50": None, "p99": None, "max": None, "since": 12, "behind": True}
+    r = lora.drone_row(d, True, NAMES)
+    assert (r["state"], r["link"], r["p99"], r["p99S"]) == ("warn", "Clock behind the ESP", "clock?", "warn")
+    assert lora.drone_row(dict(d, behind=False), True, NAMES)["state"] == "good"     # older release: no delay, no flag
+    # decoded from the frame's per-drone bit5
+    f = struct.pack("<BBHBB", 0xCA, 1, 1, 1, 1) + struct.pack("<BBbBHHHH", 1, 1 | 2 | 4 | 32, -60, 70, 0xFFFF, 0xFFFF, 0xFFFF, 5)
+    assert lora.decode(f)["drones"][0]["behind"] is True
+    r = lora.drone_row(dict(d, p50=2.0, p99=8.0, max=12.0, behind=False), True, NAMES)
+    assert (r["state"], r["link"], r["p99"]) == ("good", "Connected", "8.0 ms")
