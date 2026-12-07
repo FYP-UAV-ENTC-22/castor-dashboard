@@ -25,6 +25,7 @@ are off, so the drones see the switch go off. The ESP passes it on to the drones
 castor-main's raptor8 flies the 8. The switches start off every time the app starts.
 """
 
+import os
 import struct
 import threading
 import time
@@ -165,9 +166,11 @@ def drone_row(d, stream, names, idle="Stream off"):
 class LoraLink(threading.Thread):
     """Finds the ground receiver (or uses the configured port) and keeps the newest frame."""
 
-    def __init__(self, port_of=lambda: "auto"):
+    def __init__(self, port_of=lambda: "auto", log_dir=lambda: ""):
         super().__init__(name="lora", daemon=True)
         self.port_of = port_of          # "auto" or a device path, read again on every search
+        self.log_dir = log_dir          # every status frame goes to <log_dir>/payload_link_<start>.csv ("" = none)
+        self.log_file, self.log_path = None, ""
         self.lock = threading.Lock()
         self.quit = threading.Event()
         self.port, self.alive_t, self.frame, self.frame_t, self.rssi, self.snr = "", 0.0, None, 0.0, None, None
@@ -242,6 +245,8 @@ class LoraLink(threading.Thread):
                         f = decode(val[2]) if kind == "pkt" else None
                         if f is not None:
                             self.frame, self.frame_t, self.rssi, self.snr = f, time.time(), val[0], val[1]
+                    if f is not None:
+                        self.log(f, val[0], val[1])
                     if f is not None and f["version"] >= 2:
                         try:            # answer at once: the payload listens until its next frame
                             s.write(self.switch_line().encode())
@@ -258,6 +263,37 @@ class LoraLink(threading.Thread):
             with self.lock:
                 if self.port == dev:
                     self.port = ""
+
+    LOG_COLS = ("time,seq,lora_rssi_dbm,lora_snr_db,stream,fc_heard,fc_armed,esp_time,drone,on_wifi,wifi_rssi_dbm,"
+                "session,report,poses_hz,delay_p50_ms,delay_p99_ms,delay_max_ms,since_last_ms,raptor_state,raptor_reason,raptor_laps")
+
+    def log(self, f, rssi, snr):
+        """One line per drone for every status frame (the payload sends one a second). The file is
+        made on the first frame of each app start, in the app's log folder; a failure only stops the log."""
+        try:
+            if self.log_file is None:
+                d = self.log_dir()
+                if not d:
+                    return
+                os.makedirs(d, exist_ok=True)
+                self.log_path = os.path.join(d, time.strftime("payload_link_%Y%m%d_%H%M%S.csv"))
+                self.log_file = open(self.log_path, "a", buffering=1)
+                self.log_file.write(self.LOG_COLS + "\n")
+            t = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()) + f".{int(time.time() % 1 * 1000):03d}"
+            esp = "gps" if f["gps_time"] else "real" if f["time_real"] else "own"
+            v = lambda x: "" if x is None else str(x)
+            for d in f["drones"] or [None]:
+                head = f"{t},{f['seq']},{rssi:.1f},{snr:.1f},{int(f['stream'])},{int(f['fc'])},{int(f['armed'])},{esp}"
+                if d is None:
+                    self.log_file.write(head + "," * 13 + "\n")
+                    continue
+                r = d.get("raptor") or {}
+                self.log_file.write(",".join([head, str(d["num"]), str(int(d["wifi"])), v(d["rssi"]), str(int(d["session"])),
+                                              str(int(d["report"])), v(d["rate"]), v(d["p50"]), v(d["p99"]), v(d["max"]),
+                                              v(d["since"]), v(r.get("state")), v(r.get("reason")), v(r.get("laps"))]) + "\n")
+        except OSError:
+            self.log_file = None
+            self.log_dir = lambda: ""
 
     def view(self, names, now=None):
         """The control panel's status: receiver, payload, and one row per drone."""
@@ -300,6 +336,7 @@ class LoraLink(threading.Thread):
         else:
             rap = ""
         return {"state": state, "text": text, "port": port.replace("/dev/", "") if rx else "",
+                "log": self.log_path,
                 "raptorNote": rap, "raptorReady": bool(f and heard and f["version"] >= 2),
                 "age": "" if age is None else (f"{age:.1f} s ago" if age < 60 else f"{age / 60:.0f} min ago"),
                 "signal": "" if rssi is None else f"{rssi:.0f} dBm, SNR {snr:.1f} dB",
