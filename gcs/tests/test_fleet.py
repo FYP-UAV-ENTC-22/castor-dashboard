@@ -202,6 +202,10 @@ def test_setup_fields():
     for line in ("  id: 2 ", "  namespace: drone2\n", "  hardware: rpi5\n", "  size: 3 ", "  index: 1 ", "  enabled: false ", "  role: drone\n"):
         assert line in y, line
     assert "  enabled: true " in fleet.robot_yaml(dict(hosts["drone1"], fc=True), "rpi5")
+    # control only with fc, and only written when on (older images reject unknown keys)
+    assert "control" not in y and "control" not in fleet.robot_yaml(dict(hosts["drone1"], control=True), "rpi5")
+    yc = fleet.robot_yaml(dict(hosts["drone1"], fc=True, control=True), "rpi5")
+    assert '  px4_namespace: ""\n  control: true ' in yc
     d = fleet.parse_probe(PROBE_OUT + "model=Raspberry Pi 5 Model B Rev 1.1\nready=1\nupdate=ok 986c805f6069 1796165100 deploy\n"
                           "deploy=2026-12-02T11:00:00+05:30 drone1 release=986c805f6069 zenoh-bridge unchanged  sha256:87c4\n")
     c = fleet.summarize({"name": "drone1"}, d, 10)

@@ -20,6 +20,21 @@ def frame(drones, stream=True, real=True, seq=7, fc=True, test=False, enabled=Tr
     return b
 
 
+def frame2(drones, switch_mask=0, switch_fresh=True, switch_seq=0, **k):
+    """Status frame v2: v1's fields + RAPTOR switch echo + per drone state/reason/laps."""
+    v1 = frame(drones, **k)
+    b = bytearray(v1[:6]); b[1] = 2
+    b += bytes([switch_mask, 1 if switch_fresh else 0, switch_seq])
+    for i, d in enumerate(drones):
+        rec = bytearray(v1[6 + 12 * i: 18 + 12 * i])
+        r = d.get("raptor")
+        if r is not None:
+            rec[1] |= 16
+        rec += bytes([r[0], r[1], r[2], 0]) if r is not None else bytes(4)
+        b += rec
+    return bytes(b)
+
+
 GOOD = [{"num": 1, "p50": 1.6, "p99": 9.5, "max": 27.7}, {"num": 2, "rssi": -61, "p50": 2.1, "p99": 25.0, "max": 115.0},
         {"num": 3, "wifi": False, "session": False, "report": False, "rssi": 0, "rate": 0, "since": 0xFFFF}]
 
@@ -29,7 +44,7 @@ def test_decode_and_rows():
     assert f["seq"] == 7 and f["stream"] and f["time_real"] and len(f["drones"]) == 3
     d1, d2, d3 = f["drones"]
     assert d1 == {"num": 1, "wifi": True, "session": True, "report": True, "rssi": -52, "rate": 71,
-                  "p50": 1.6, "p99": 9.5, "max": 27.7, "since": 5}
+                  "p50": 1.6, "p99": 9.5, "max": 27.7, "since": 5, "raptor": None}
     assert d3["rssi"] is None and d3["since"] is None and d3["p99"] is None
     r1, r2, r3 = (lora.drone_row(d, True, NAMES) for d in f["drones"])
     assert (r1["state"], r1["link"], r1["rate"], r1["p99"], r1["max"], r1["wifi"]) == ("good", "Connected", "71 Hz", "9.5 ms", "27.7 ms", "-52 dBm")
@@ -40,7 +55,7 @@ def test_decode_and_rows():
     assert old["p99"] is None and lora.drone_row(old, True, NAMES)["state"] == "good"
     assert lora.drone_row(dict(d1, rate=30), True, NAMES)["link"] == "Few poses"
     assert lora.drone_row(d1, False, NAMES)["state"] == "off"
-    assert lora.decode(b"\xca\x02" + bytes(10)) is None and lora.decode(frame(GOOD)[:20]) is None and lora.decode(b"") is None
+    assert lora.decode(b"\xca\x03" + bytes(10)) is None and lora.decode(frame(GOOD)[:20]) is None and lora.decode(b"") is None
     st = lambda **k: lora.stream_text(lora.decode(frame([], **k)))
     assert st() == "On" and st(test=True) == "On, test pose" and st(enabled=False, stream=False) == "Off"
     assert st(stream=False, fc=False) == "No flight controller"
@@ -49,6 +64,72 @@ def test_decode_and_rows():
     assert lora.parse_line("ALIVE castor-lora-ground rx=3 crc=0 tx=0") == ("alive", None)
     assert lora.parse_line("PKT -61.0 9.5 ca01") == ("pkt", (-61.0, 9.5, b"\xca\x01"))
     assert lora.parse_line("PKT junk") == (None, None) and lora.parse_line("S t=1 bw=20") == (None, None)
+
+
+def test_raptor_frames_and_rows():
+    assert lora.switch_frame(5, {1, 3}) == bytes([0xCB, 1, 5, 0b101]) and lora.switch_frame(300, set()) == bytes([0xCB, 1, 44, 0])
+    drones = [dict(GOOD[0], raptor=(3, 0, 2)), dict(GOOD[1], raptor=(1, 6, 0)), dict(GOOD[2])]
+    f = lora.decode(frame2(drones, switch_mask=1, switch_seq=9))
+    assert f["version"] == 2 and f["switch_mask"] == 1 and f["switch_fresh"] and f["switch_seq"] == 9
+    d1, d2, d3 = f["drones"]
+    assert d1["p99"] == 9.5 and d1["raptor"] == {"state": 3, "reason": 0, "laps": 2}   # v1 fields still right
+    assert d2["raptor"]["reason"] == 6 and d3["raptor"] is None
+    assert lora.raptor_row(d1, True, True) == ("good", "Flying the 8, lap 3")
+    assert lora.raptor_row(d2, True, True) == ("bad", "Refused: too low (under 1.5 m) (switch off to clear)")
+    assert lora.raptor_row(d3, False, True)[1] == "--"                  # not on Wi-Fi, no report
+    off = dict(d1, raptor={"state": 0, "reason": 0, "laps": 0})
+    assert lora.raptor_row(off, False, True) == ("off", "Off")
+    assert lora.raptor_row(off, True, True) == ("warn", "Switch on, waiting for the drone")
+    assert lora.raptor_row(off, True, False) == ("warn", "Switch on, not reaching the payload")
+    ab = dict(d1, raptor={"state": 6, "reason": 10, "laps": 4})
+    assert lora.raptor_row(ab, True, True) == ("bad", "Aborted: PX4 left RAPTOR (switch off to clear)")
+    assert lora.decode(frame2(drones)[:30]) is None                     # cut short
+    assert lora.decode(frame(GOOD))["switch_mask"] is None              # v1: no switch echo
+
+
+def test_switch_frame_answers_each_status_frame():
+    m, path = fake_receiver()
+    link = lora.LoraLink(lambda: path)
+    link.start()
+    got = b""
+    def read_tx(t=3.0):
+        nonlocal got
+        end = time.time() + t
+        while b"\n" not in got and time.time() < end:
+            try:
+                got += os.read(m, 256)
+            except BlockingIOError:
+                time.sleep(.02)
+        line, _, got = got.partition(b"\n")
+        return line.decode()
+    os.set_blocking(m, False)
+    try:
+        end = time.time() + 5
+        while link.view(NAMES)["state"] != "warn" and time.time() < end:
+            os.write(m, b"ALIVE castor-lora-ground rx=0 crc=0 tx=0\n")
+            time.sleep(.2)
+        drones = [dict(GOOD[0], raptor=(0, 0, 0)), dict(GOOD[1], raptor=(0, 0, 0))]
+        os.write(m, f"PKT -63.0 9.8 {frame(GOOD).hex()}\n".encode())       # v1 payload firmware: nothing sent back
+        time.sleep(.4)
+        assert read_tx(0.3) == ""
+        link.set_raptor(2, True)
+        os.write(m, f"PKT -63.0 9.8 {frame2(drones, switch_fresh=False).hex()}\n".encode())
+        line = read_tx()
+        assert line.startswith("TX cb01") and line.endswith("02"), line   # drone 2 on
+        seq = int(line[7:9], 16)
+        v = link.view(NAMES)
+        assert v["raptorReady"] and v["drones"][1]["raptorOn"] and not v["drones"][0]["raptorOn"]
+        assert v["raptorNote"] == "Switch frames are not reaching the payload yet"   # none heard there yet
+        os.write(m, f"PKT -63.0 9.8 {frame2(drones, switch_mask=2, switch_seq=seq).hex()}\n".encode())
+        line = read_tx()
+        time.sleep(.1)
+        v = link.view(NAMES)
+        assert v["raptorNote"] == "" and v["drones"][1]["raptor"] == "Switch on, waiting for the drone"
+        link.set_raptor(2, False)
+        os.write(m, f"PKT -63.0 9.8 {frame2(drones).hex()}\n".encode())
+        assert read_tx().endswith("00")                                    # all off is sent too
+    finally:
+        link.stop(); link.join(3); os.close(m)
 
 
 def fake_receiver():
@@ -131,6 +212,12 @@ def test_control_page(tmp_path, monkeypatch):
             for _ in range(10):
                 app.processEvents(); time.sleep(.02)
         assert g.ctrl["state"] == "good" and len(g.ctrl["drones"]) == 3
+        os.write(m, f"PKT -63.0 9.8 {frame2([dict(GOOD[0], raptor=(3, 0, 1)), GOOD[1], GOOD[2]]).hex()}\n".encode())
+        g.setRaptor(1, True)
+        end = time.time() + 4
+        while not g.ctrl.get("raptorReady") and time.time() < end:
+            app.processEvents(); time.sleep(.02)
+        assert g.ctrl["drones"][0]["raptorOn"] and g.ctrl["drones"][0]["raptor"].startswith("Flying the 8")
         for _ in range(20):
             app.processEvents(); time.sleep(.02)
         w.grabWindow().save(os.environ.get("SHOT", str(tmp_path / "ctrl.png")))

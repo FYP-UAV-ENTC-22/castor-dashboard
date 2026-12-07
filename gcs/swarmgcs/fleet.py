@@ -417,14 +417,17 @@ def hardware(model):
 
 def robot_yaml(h, hw):
     """robot.yaml for a host, from the naming convention (fleet.json may override id, namespace,
-    team_size, team_index, fc). The FC link stays off unless fc: true: nothing talks to a flight
-    controller until someone decides it should."""
+    team_size, team_index, fc, control). The FC link stays off unless fc: true: nothing talks to a flight
+    controller until someone decides it should. control: true (with fc) lets the Pi fly the drone
+    (setpoints and mode commands, e.g. the Control page's RAPTOR switch); the line is only written
+    then, so a Pi on a release from before fc.control (castor-main PR #17) still reads the file."""
     slot = h.get("slot") or 1
     rid = h.get("id", slot)
     ns = h.get("namespace", h["name"])
     size = h.get("team_size", 3)
     idx = h.get("team_index", slot - 1)
     fc = "true" if h.get("fc") else "false"
+    control = "\n  control: true          # the Pi may fly the drone (setpoints + mode commands to PX4)" if h.get("fc") and h.get("control") else ""
     # the name Set up gives the UART on GPIO 14/15 of a Pi 5 drone (its --uart condition)
     dev = "/dev/castor-fc" if h.get("role", "drone") == "drone" and hw == "rpi5" else "/dev/ttyAMA0"
     return f"""# /etc/castor/robot.yaml: who this host is, written by the CASTOR dashboard's "Set up".
@@ -449,7 +452,7 @@ fc:
   device: {dev}
   baud: 921600
   udp_port: 8888
-  px4_namespace: ""
+  px4_namespace: ""{control}
 
 mavlink:
   enabled: false
