@@ -40,8 +40,9 @@ Rectangle {
         Label_ { text: "What the card says; empty: from the name"; color: T.faint; font.pixelSize: T.small }
         Item { Layout.columnSpan: 3; Layout.preferredHeight: T.control; Layout.fillWidth: true
             Row { spacing: 8
-                Btn { primary: true; text: f.old ? "Save" : "Add"; enabled: name.text.trim() !== ""; onClicked: f.save() }
-                Btn { text: "Cancel"; onClicked: f.done(f.old) }
+                Btn { primary: true; text: f.old ? "Save" : "Add"; enabled: name.text.trim() !== ""
+                    tip: "Write it into the fleet's fleet.json. Nothing on the Pi itself changes"; onClicked: f.save() }
+                Btn { text: "Cancel"; tip: "Leave the list as it was"; onClicked: f.done(f.old) }
                 Label_ { id: err; height: T.control; color: T.state("bad") } } }
         Label_ { Layout.columnSpan: 3; color: T.faint; font.pixelSize: T.small; text: "Saved in " + gcs.fleetConf + "/fleet.json. Commit that file to share it with the team." } }
 }

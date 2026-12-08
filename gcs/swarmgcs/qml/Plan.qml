@@ -13,6 +13,7 @@ Rectangle {
             const q = t[t.length - 1]; if (!q || Math.hypot(q[0] - d.x, q[1] - d.y) > .1) { t.push([d.x, d.y]); if (t.length > 240) t.shift() } }
         if (visible) c.requestPaint() }
     Canvas { id: c; anchors.fill: parent
+        Tip { text: "Top view in metres, north up: where the drones are in relation to each other and to the base (the square). The bar at the bottom is the scale" }
         onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
         onPaint: {
             const g = getContext("2d"), W = width, H = height; g.reset()
@@ -40,6 +41,7 @@ Rectangle {
             g.fillStyle = T.dim; g.textAlign = "left"; g.fillText(st + " m", 18 + px, H - 10); g.textAlign = "right"; g.fillText("N up", W - 10, H - 10)
         } }
     Row { anchors { right: parent.right; top: parent.top; margins: 6 } spacing: 4
-        Btn { text: p.withBase ? "Drones only" : "Show base"; implicitHeight: 24; onClicked: { p.withBase = !p.withBase; c.requestPaint() } }
-        Btn { text: "Clear trails"; implicitHeight: 24; onClicked: { p.trails = [[], [], [], []]; c.requestPaint() } } }
+        Btn { text: p.withBase ? "Drones only" : "Show base"; implicitHeight: 24; onClicked: { p.withBase = !p.withBase; c.requestPaint() }
+            tip: p.withBase ? "Fit the view to the drones alone" : "Keep the base station in the view as well, however far it is" }
+        Btn { text: "Clear trails"; implicitHeight: 24; tip: "Forget the paths flown so far"; onClicked: { p.trails = [[], [], [], []]; c.requestPaint() } } }
 }

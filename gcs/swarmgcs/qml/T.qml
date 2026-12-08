@@ -9,6 +9,7 @@ QtObject {
     readonly property int title: 15      // the status in the top bar
     readonly property int mode: 17       // flight mode
     readonly property int control: 28    // height of buttons and fields
+    readonly property int tipWait: 500   // how long the mouse rests on something before its help text comes
     readonly property color window: "#222222"
     readonly property color toolbar: "#181818"
     readonly property color panel: "#2a2a2a"

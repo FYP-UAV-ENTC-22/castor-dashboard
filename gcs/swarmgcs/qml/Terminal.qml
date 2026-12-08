@@ -31,9 +31,9 @@ Item {
                         text: sure ? "?" : "\u00d7"; color: sure ? T.state("warn") : tc.containsMouse ? T.text : T.dim; font.pixelSize: T.body; font.weight: Font.DemiBold
                         Timer { id: calm; interval: 3000; onTriggered: tx.sure = false }
                         MouseArea { id: tc; anchors { fill: parent; margins: -7 } hoverEnabled: true
-                            ToolTip.visible: containsMouse; ToolTip.delay: 500; ToolTip.text: tx.sure ? "Click again: what runs in it ends" : "Close this terminal"
+                            ToolTip.visible: containsMouse; ToolTip.delay: T.tipWait; ToolTip.text: tx.sure ? "Click again: what runs in it ends" : "Close this terminal"
                             onClicked: { if (tx.sure || !tab.s.running) gcs.terms.close(tab.index); else { tx.sure = true; calm.restart() } } } } } }
-            Btn { id: add; visible: p.n > 0; text: "New  ▾"; onClicked: menu.visible ? menu.close() : menu.open()
+            Btn { id: add; visible: p.n > 0; text: "New  ▾"; tip: "Another shell, on any Pi of the list"; onClicked: menu.visible ? menu.close() : menu.open()
                 Popup { id: menu; y: add.height + 4; width: 240; padding: 6; enter: null; exit: null; closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
                     background: Rectangle { color: T.panel; border.color: T.lineHi; radius: 4 }
                     contentItem: Column { spacing: 2
@@ -46,14 +46,14 @@ Item {
                                 Label_ { anchors { right: parent.right; rightMargin: 10 } height: 28; text: mi.h.status || ""; color: T.state(mi.h.state); font.pixelSize: T.small } } } } } }
             Item { Layout.fillWidth: true }
             Row { visible: p.n > 1; spacing: 2; Layout.preferredHeight: T.control
-                Chip { y: 2; text: "One"; on: !p.tiles; onClicked: { p.tiles = false; Qt.callLater(p.focusTerm) } }
-                Chip { y: 2; text: "Side by side"; on: p.tiles; onClicked: { p.tiles = true; Qt.callLater(p.focusTerm) } } }
-            Btn { visible: p.n > 0; text: "A−"; onClicked: gcs.terms.zoom(-1); ToolTip.visible: hovered; ToolTip.delay: 600; ToolTip.text: "Smaller text (Ctrl+−)" }
-            Btn { visible: p.n > 0; text: "A+"; onClicked: gcs.terms.zoom(1); ToolTip.visible: hovered; ToolTip.delay: 600; ToolTip.text: "Larger text (Ctrl++)" }
-            Btn { visible: p.n > 0; text: "Copy"; onClicked: { const t = views.itemAt(p.current); t.view.copy(); t.view.forceActiveFocus() }
-                ToolTip.visible: hovered; ToolTip.delay: 600; ToolTip.text: "The marked text (Ctrl+Shift+C)" }
-            Btn { visible: p.n > 0; text: "Paste"; onClicked: { const t = views.itemAt(p.current); t.view.paste(); t.view.forceActiveFocus() }
-                ToolTip.visible: hovered; ToolTip.delay: 600; ToolTip.text: "Ctrl+Shift+V" } }
+                Chip { y: 2; text: "One"; on: !p.tiles; tip: "One terminal at a time, with tabs"; onClicked: { p.tiles = false; Qt.callLater(p.focusTerm) } }
+                Chip { y: 2; text: "Side by side"; on: p.tiles; tip: "Every open terminal at once, in a grid"; onClicked: { p.tiles = true; Qt.callLater(p.focusTerm) } } }
+            Btn { visible: p.n > 0; text: "A−"; tip: "Smaller text (Ctrl+−)"; onClicked: gcs.terms.zoom(-1) }
+            Btn { visible: p.n > 0; text: "A+"; tip: "Larger text (Ctrl++)"; onClicked: gcs.terms.zoom(1) }
+            Btn { visible: p.n > 0; text: "Copy"; tip: "The marked text (Ctrl+Shift+C)"
+                onClicked: { const t = views.itemAt(p.current); t.view.copy(); t.view.forceActiveFocus() } }
+            Btn { visible: p.n > 0; text: "Paste"; tip: "Paste into this terminal (Ctrl+Shift+V)"
+                onClicked: { const t = views.itemAt(p.current); t.view.paste(); t.view.forceActiveFocus() } } }
         GridLayout { Layout.fillWidth: true; Layout.fillHeight: true; visible: p.n > 0; columns: p.tiles ? Math.ceil(Math.sqrt(p.n)) : 1; rowSpacing: 8; columnSpacing: 8; uniformCellWidths: true; uniformCellHeights: true
             Repeater { id: views; model: p.n
                 Rectangle { id: box; required property int index; readonly property var s: p.all[index] || null; property alias view: tv

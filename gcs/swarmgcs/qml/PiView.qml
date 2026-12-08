@@ -35,8 +35,10 @@ Item {
                         Label_ { Layout.preferredWidth: 70; text: r.m.version || "no version"; color: r.m.version ? T.text : T.dim; font.weight: r.m.version ? Font.DemiBold : Font.Normal }
                         Row { Layout.preferredWidth: 264; spacing: 6
                             Combo { id: pick; visible: !!r.m.switchable && count > 0; width: 180; model: JSON.parse(r.choices)
+                                tip: "Another version of this one component. A version marked “other messages” was built with different ROS messages than the rest and would not understand them"
                                 onModelChanged: currentIndex = Math.max(0, model.findIndex(x => x.ok)); Component.onCompleted: modelChanged() }
                             ConfirmBtn { visible: pick.visible; label: "Switch"; ask: "Restart it?"
+                                tip: "Download that version if the Pi lacks it and restart this one container. The version it runs now stays on the Pi"
                                 enabled: !p.busy && p.h.gateState === "good" && !!pick.model[pick.currentIndex] && pick.model[pick.currentIndex].ok
                                 onConfirmed: gcs.fleetSwitch(p.h.name, r.m.name, pick.currentValue) }
                             Label_ { visible: !pick.visible; height: T.control; color: T.faint; font.pixelSize: T.small; text: r.m.switchable ? "no other version" : "comes with the release" } }
@@ -44,7 +46,9 @@ Item {
                             Repeater { model: (r.m.stored || []).length
                                 Row { id: s; required property int index; readonly property var i: r.m.stored[index] || ({}); spacing: 4
                                     Label_ { height: T.control; font.pixelSize: T.small; text: (s.i.version || "") + "  " + (s.i.size || "") }
-                                    ConfirmBtn { label: "Delete"; ask: "Delete it?"; enabled: !p.busy; onConfirmed: gcs.fleetDeleteImage(p.h.name, s.i.id) } } }
+                                    ConfirmBtn { label: "Delete"; ask: "Delete it?"; enabled: !p.busy
+                                        tip: "Delete this image from the Pi's SD card. It cannot be switched to afterwards without downloading it again"
+                                        onConfirmed: gcs.fleetDeleteImage(p.h.name, s.i.id) } } }
                             Label_ { visible: (r.m.stored || []).length === 0; height: T.control; color: T.faint; font.pixelSize: T.small; text: r.m.switchable ? "nothing" : "" } } } } }
             Label_ { visible: p.parts.length === 0; Layout.fillWidth: true; Layout.preferredHeight: 40; color: T.faint
                 text: p.h.ms === undefined ? "Connect to this Pi to see its components" : p.h.ready ? "Nothing deployed yet: choose a release and Deploy" : "Set this Pi up first" }
@@ -53,12 +57,16 @@ Item {
                 text: p.old ? "These images are from before versions: deploy a release once, then single components can be switched."
                     : "Switch downloads that version if the Pi does not have it and restarts this one container. The version it ran before stays on the Pi. A version marked “other messages” was built with different ROS messages than the rest and would not understand them." }
             RowLayout { Layout.fillWidth: true; Layout.topMargin: 10; spacing: 8
-                Btn { text: "Terminal"; onClicked: gcs.termOpen(p.h.name) }
-                Btn { text: "Desktop"; onClicked: gcs.deskOpen(p.h.name) }
-                ConfirmBtn { label: "Restart"; ask: "Restart the Pi?"; enabled: p.h.ms !== undefined && !p.busy; onConfirmed: gcs.fleetPower(p.h.name, "reboot", "") }
-                ConfirmBtn { label: "Shut down"; ask: "Shut the Pi down?"; enabled: p.h.ms !== undefined && !p.busy; onConfirmed: gcs.fleetPower(p.h.name, "poweroff", "") }
-                Btn { visible: !!p.h.ready; text: "Set up again"; enabled: p.h.ms !== undefined && !p.busy; onClicked: card.again = !card.again }
-                Btn { text: "Edit"; onClicked: p.edit() }
-                ConfirmBtn { label: "Remove from the list"; ask: "Remove " + (p.h.title || "") + "?"; onConfirmed: { gcs.fleetRemove(p.h.name); p.gone() } }
+                Btn { text: "Terminal"; tip: "Open a shell on this Pi on the Terminal page"; onClicked: gcs.termOpen(p.h.name) }
+                Btn { text: "Desktop"; tip: "Show this Pi's desktop on the Desktop page"; onClicked: gcs.deskOpen(p.h.name) }
+                ConfirmBtn { label: "Restart"; ask: "Restart the Pi?"; enabled: p.h.ms !== undefined && !p.busy
+                    tip: "Reboot the Pi. Its containers come back by themselves"; onConfirmed: gcs.fleetPower(p.h.name, "reboot", "") }
+                ConfirmBtn { label: "Shut down"; ask: "Shut the Pi down?"; enabled: p.h.ms !== undefined && !p.busy
+                    tip: "Shut the Pi down for good. Only its power switch brings it back"; onConfirmed: gcs.fleetPower(p.h.name, "poweroff", "") }
+                Btn { visible: !!p.h.ready; text: "Set up again"; enabled: p.h.ms !== undefined && !p.busy
+                    tip: "Run the setup once more, for instance after the Pi was reinstalled or its robot.yaml should change"; onClicked: card.again = !card.again }
+                Btn { text: "Edit"; tip: "Change this Pi's name, address, login or number in the list"; onClicked: p.edit() }
+                ConfirmBtn { label: "Remove from the list"; ask: "Remove " + (p.h.title || "") + "?"
+                    tip: "Take this Pi out of the fleet list on this laptop"; onConfirmed: { gcs.fleetRemove(p.h.name); p.gone() } }
                 Label_ { Layout.fillWidth: true; color: T.faint; font.pixelSize: T.small; text: "Removing it here changes nothing on the Pi" } } } }
 }

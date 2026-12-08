@@ -67,6 +67,7 @@ class Qgc(QObject):
     def __init__(self, parent=None, port=lambda: 14550):
         super().__init__(parent)
         self.port, self.p, self.win, self.d, self.t0 = port, None, None, None, 0.0
+        self.inside, self.step, self.t1 = False, 0, 0.0         # putting the window into the page: enter()
         self.state_ = "off" if os.path.exists(PROGRAM) and QGuiApplication.platformName() == "xcb" else "none"
         self.text_ = "" if self.state_ == "off" else "This dashboard image has no QGroundControl in it: update it" if not os.path.exists(PROGRAM) else "QGroundControl can be shown here on an X11 screen only"
         self.look = QTimer(self, interval=100)
@@ -100,18 +101,61 @@ class Qgc(QObject):
         if self.p.poll() is not None:
             return self.ended("QGroundControl was closed" if self.win or self.p.returncode == 0 else f"QGroundControl stopped ({self.p.returncode}): see {HOME}/last.log")
         if self.win:
+            if not self.inside:
+                self.enter()
             return
         wid = find(self.d, self.p.pid)
         if wid:
             self.win = QWindow.fromWinId(wid)
-            self.look.setInterval(500)
             self.set("on")
         elif time.monotonic() - self.t0 > 60:
             self.stop()
             self.set("off", f"QGroundControl did not open a window: see {HOME}/last.log")
 
+    def enter(self):
+        """Put QGroundControl's window inside the page's window in X11 too, a step at a time.
+
+        WindowContainer (Qgc.qml) makes the page's window the parent of this one and gives it its
+        place and size, but all it does in X is ask for the window to be moved there. By then the
+        window manager has the window in a frame of its own, and it answers by taking it back out:
+        a manager that stops managing a window puts it under the root window again, where it is
+        mapped, seen and framed anew. So the window has to be taken off the screen first, which
+        makes the manager drop the frame for good, and only then moved in and shown again. The
+        manager needs a moment for its half, hence the steps, and it may still be quicker than us,
+        hence the check at the end and starting over.
+        """
+        host = self.win.parent()                        # WindowContainer sets it, a frame or two after the window is found
+        if host is None:
+            return
+        if not self.t1:
+            self.t1 = time.monotonic()
+        try:
+            w = self.d.create_resource_object("window", int(self.win.winId()))
+            root, parent, want = self.d.screen().root.id, w.query_tree().parent.id, int(host.winId())
+            if self.step == 0:                          # ask the manager to let the window go
+                w.unmap()
+                self.step = 1
+            elif self.step == 1 and parent == root:     # it has dropped the frame: move the window in and show it
+                g = self.win.geometry()                 # where the page wants it, inside the page's window
+                w.reparent(self.d.create_resource_object("window", want), g.x(), g.y())
+                w.map()
+                self.step = 2
+            elif self.step >= 2:                        # it stays in only if the manager leaves it alone
+                self.step = self.step + 1 if parent == want else 0
+                self.inside = self.step > 5
+            self.d.sync()
+        except Exception as e:                          # X11 has its own for every way this can go wrong
+            print(f"qgc: could not move QGroundControl's window into the page: {e}", flush=True)
+            self.inside = True
+        if not self.inside and time.monotonic() - self.t1 > 10:
+            print("qgc: the window manager keeps QGroundControl's window out of the page; it stays a window of its own", flush=True)
+            self.inside = True
+        if self.inside:
+            self.look.setInterval(500)                  # from here the timer only watches for the end
+
     def ended(self, text=""):
         self.look.stop()
+        self.inside, self.step, self.t1 = False, 0, 0.0
         self.p, win, self.win = None, self.win, None
         self.set("off", text)                           # the page lets go of the window first
         if win:
