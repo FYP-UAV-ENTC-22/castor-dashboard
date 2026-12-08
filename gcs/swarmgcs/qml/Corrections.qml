@@ -27,7 +27,8 @@ ScrollView {
                     Label_ { x: 440; height: 34; text: (rw.m.hz || "--") + " Hz" }
                     Label_ { x: 540; height: 34; text: rw.m.age || "" }
                     Label_ { x: 640; height: 34; text: rw.m.n || 0 }
-                    Toggle { id: sw; anchors { right: parent.right; verticalCenter: parent.verticalCenter } checked: rw.m.sent === true; enabled: rw.m.lock !== true; onToggled: { gcs.sendId(rw.m.id, checked); sw.checked = Qt.binding(() => rw.m.sent === true) } } } } }
+                    Toggle { id: sw; anchors { right: parent.right; verticalCenter: parent.verticalCenter } checked: rw.m.sent === true; enabled: rw.m.lock !== true; onToggled: { gcs.sendId(rw.m.id, checked); sw.checked = Qt.binding(() => rw.m.sent === true) }
+                        tip: rw.m.lock === true ? "The drones need this one: it is always sent" : "Pass this message on to the drones. Off saves room on the radio" } } } }
         Label_ { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: T.dim; font.pixelSize: T.small; text: "Base position messages are always sent. Turn other messages off only if the rate is too high for the radio." }
         Item { height: 12 } }
 }

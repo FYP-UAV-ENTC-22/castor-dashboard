@@ -9,6 +9,7 @@ Item {
     property string state_
     property var rows: []
     property string action: ""
+    property string tip                 // one line of help, while the mouse rests on it
     signal act
     // a choice of one in the popup: [{ value, text, note, off }], its headline, and the value that counts now
     property var choices: []
@@ -19,6 +20,7 @@ Item {
     width: r.implicitWidth + 18; height: parent ? parent.height : 44
     function labelClicked() { pop.visible ? pop.close() : pop.open() }
     HoverHandler { id: hov }
+    ToolTip.text: i.tip; ToolTip.visible: i.tip !== "" && hov.hovered && !pop.visible; ToolTip.delay: T.tipWait
     Rectangle { anchors { fill: parent; topMargin: 5; bottomMargin: 5 } radius: 3; color: hov.hovered || pop.visible ? "#22ffffff" : "transparent" }
     MouseArea { anchors.fill: parent; onClicked: i.labelClicked() }
     Row { id: r; anchors.centerIn: parent; spacing: 8

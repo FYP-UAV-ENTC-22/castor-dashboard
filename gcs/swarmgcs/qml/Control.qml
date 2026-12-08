@@ -11,7 +11,12 @@ Item {
     TextMetrics { id: linkM; text: longest; font.pixelSize: T.body; font.features: { "tnum": 1 } }
     readonly property real maxW: width - 16 - 24      // the card's inside at most
     readonly property real linkW: Math.max(120, Math.min(maxW - 364, Math.max(170, Math.ceil(linkM.advanceWidth) + 14 + 16)))
-    readonly property var cols: [["Drone", 74], ["Link", linkW], ["Wi-Fi", 70], ["Poses", 60], ["Delay p99", 80], ["Delay max", 80]]
+    readonly property var cols: [["Drone", 74, "The drone, as the payload names it"],
+                                 ["Link", linkW, "What the payload's ESP32 says about its pose stream to this drone"],
+                                 ["Wi-Fi", 70, "Signal between the payload's access point and this drone's Pi"],
+                                 ["Poses", 60, "Payload poses a second this drone is getting"],
+                                 ["Delay p99", 80, "Delay of the pose on the way to this drone: all but the worst hundredth are under this"],
+                                 ["Delay max", 80, "The worst delay of a pose on the way to this drone"]]
     readonly property real tableW: cols.reduce((a, k) => a + k[1], 0)
     ColumnLayout { anchors { left: parent.left; top: parent.top; margins: 8 } spacing: 8
         Rectangle { Layout.preferredWidth: Math.min(maxW, Math.max(600, tableW, head.implicitWidth, streamL.implicitWidth)) + 24; implicitHeight: col.implicitHeight + 16; color: T.panel; radius: 3; border.color: T.line
@@ -24,7 +29,8 @@ Item {
                 Label_ { id: streamL; Layout.fillWidth: true; Layout.minimumWidth: 0; visible: c.stream !== ""; text: "Pose stream: " + c.stream + "    Flight controller: " + c.fc + "    ESP time: " + c.time; color: T.dim; font.pixelSize: T.small }
                 Rectangle { Layout.fillWidth: true; height: 1; color: T.line; visible: c.drones.length > 0 }
                 Row { visible: c.drones.length > 0; spacing: 0
-                    Repeater { model: cols; Label_ { required property var modelData; width: modelData[1]; text: modelData[0]; color: T.dim; font.pixelSize: T.small } } }
+                    Repeater { model: cols; Label_ { required property var modelData; width: modelData[1]; text: modelData[0]; color: T.dim; font.pixelSize: T.small
+                        Tip { text: modelData[2] } } } }
                 Repeater { model: c.drones
                     Row { required property var modelData; readonly property var d: modelData; spacing: 0; height: 22
                         readonly property color fade: d.state === "off" ? T.faint : T.text
@@ -56,6 +62,7 @@ Item {
                         Item { Layout.preferredWidth: 60; implicitHeight: 28
                             Toggle { id: rsw; anchors.verticalCenter: parent.verticalCenter; checked: d.raptorOn === true
                                 enabled: c.raptorReady || d.raptorOn === true      // off always works
+                                tip: d.raptorOn === true ? "Back to the middle of the figure, then Position" : "Fly the figure 8 in RAPTOR around where this drone is. It needs Position or Hold and 1.5 m of height"
                                 onToggled: { gcs.setRaptor(d.num, checked); checked = Qt.binding(() => d.raptorOn === true) } } }
                         Rectangle { width: 8; height: 8; radius: 4; color: T.state(d.raptorS) }
                         Label_ { Layout.leftMargin: 6; Layout.fillWidth: true; Layout.minimumWidth: 0; text: d.raptor || "--"
