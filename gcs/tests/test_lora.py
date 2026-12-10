@@ -91,6 +91,7 @@ def test_switch_frame_answers_each_status_frame():
     m, path = fake_receiver()
     link = lora.LoraLink(lambda: path)
     link.start()
+    link.connect()                      # nothing is opened until the top bar's Connect
     got = b""
     def read_tx(t=3.0):
         nonlocal got
@@ -142,11 +143,12 @@ def fake_receiver():
 def test_reader_states(tmp_path):
     m, path = fake_receiver()
     link = lora.LoraLink(lambda: path, lambda: str(tmp_path / "logs"))
-    assert link.view(NAMES)["state"] == "off"
+    assert link.view(NAMES)["state"] == "off"            # "off" now means Disconnected
     link.start()
+    link.connect()
     try:
         end = time.time() + 5           # like the receiver, repeat: opening the port drops what was waiting
-        while link.view(NAMES)["state"] != "warn" and time.time() < end:
+        while not link.view(NAMES)["port"] and time.time() < end:       # until the receiver is found
             os.write(m, b"CASTOR-LORA-GROUND 1 B2B connector kit\nALIVE castor-lora-ground rx=0 crc=0 tx=0\n")
             time.sleep(.2)
         v = link.view(NAMES)
@@ -160,7 +162,7 @@ def test_reader_states(tmp_path):
         assert v["fc"] == "Disarmed"
         assert [r["state"] for r in v["drones"]] == ["good", "good", "bad"]
         late = link.view(NAMES, now=time.time() + 6)            # receiver silent, payload too
-        assert late["state"] == "off" and late["drones"][0]["state"] == "off"
+        assert late["state"] == "bad" and late["drones"][0]["state"] == "off"    # a payload that stopped
         os.write(m, b"ALIVE castor-lora-ground rx=1 crc=0 tx=0\n")
         time.sleep(.3)
         os.write(m, f"PKT -63.0 9.8 {frame(GOOD, stream=False).hex()}\n".encode())
@@ -214,6 +216,8 @@ def test_control_page(tmp_path, monkeypatch):
     e.load(QUrl.fromLocalFile(os.path.join(R, "swarmgcs/qml/Main.qml"))); assert e.rootObjects(), warnings
     try:
         w = e.rootObjects()[0]; w.setProperty("page", 5)
+        g.toggle("lora")                # the top bar's Connect: with autoconnect off nothing is open
+        assert g.top["lora"]["on"] and g.top["anyOn"] and not g.top["allOn"]
         end = time.time() + 6
         while g.ctrl["state"] != "good" and time.time() < end:
             os.write(m, f"ALIVE castor-lora-ground rx=1 crc=0 tx=0\nPKT -63.0 9.8 {frame(GOOD).hex()}\n".encode())

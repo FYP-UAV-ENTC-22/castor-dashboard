@@ -42,7 +42,7 @@ Item {
                         Label_ { width: cols[3][1]; height: parent.height; text: d.rate; color: d.rateS && d.state !== "off" ? T.state(d.rateS) : fade }
                         Label_ { width: cols[4][1]; height: parent.height; text: d.p99; color: d.p99S && d.state !== "off" ? T.state(d.p99S) : fade }
                         Label_ { width: cols[5][1]; height: parent.height; text: d.max; color: d.maxS && d.state !== "off" ? T.state(d.maxS) : fade } } }
-                Label_ { visible: c.drones.length === 0 && c.state === "off"; text: "Plug in the ground LoRa receiver (firmware/lora_ground)."; color: T.dim; font.pixelSize: T.small }
+                Label_ { visible: c.drones.length === 0 && !c.on; text: "Press Connect in the top bar. With Real it needs the ground LoRa receiver plugged in (firmware/lora_ground); with Simulator it connects to the mock receiver."; color: T.dim; font.pixelSize: T.small; Layout.fillWidth: true; Layout.minimumWidth: 0; wrapMode: Text.WordWrap }
                 Label_ { visible: !!c.log; Layout.fillWidth: true; Layout.minimumWidth: 0; text: "Logging every frame to " + c.log; color: T.faint; font.pixelSize: T.small } } }
         // RAPTOR: one switch per drone. On: a drone that is flying in Position or Hold, 1.5 m up or more, flies a
         // figure 8 in RAPTOR around where it is, until switched off; off: back to the centre, then Position.

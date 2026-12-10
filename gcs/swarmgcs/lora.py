@@ -33,6 +33,8 @@ import time
 import serial
 from serial.tools import list_ports
 
+from . import port as port_mod
+
 MAGIC, VERSIONS = 0xCA, (1, 2)
 SWITCH_MAGIC = 0xCB
 ESPRESSIF = 0x303A
@@ -179,6 +181,9 @@ class LoraLink(threading.Thread):
         self.log_file, self.log_path = None, ""
         self.lock = threading.Lock()
         self.quit = threading.Event()
+        self.on = threading.Event()     # Connect/Disconnect: nothing is opened or searched for while clear
+        self.note = ""                  # why it is not connected, for the window
+        self.s = None                   # the open port, so Disconnect can close it from the window's thread
         self.port, self.alive_t, self.frame, self.frame_t, self.rssi, self.snr = "", 0.0, None, 0.0, None, None
         self.ignored = set()            # (device, serial number) that did not answer as a receiver
         self.raptor_on = set()          # drone numbers whose RAPTOR switch is on (never saved)
@@ -199,6 +204,26 @@ class LoraLink(threading.Thread):
     def stop(self):
         self.quit.set()
 
+    def connect(self):
+        """Connect (top bar, with the base and the radio). Opening and searching happen in the thread."""
+        with self.lock:
+            self.note = ""
+        self.on.set()
+
+    def disconnect(self):
+        """Disconnect: close the port, forget the last frame, and search for nothing until Connect."""
+        self.on.clear()
+        s = self.s
+        if s is not None:
+            try:
+                s.close()               # the read in the thread returns at once
+            except OSError:
+                pass
+        with self.lock:
+            self.port, self.alive_t, self.frame, self.frame_t, self.rssi, self.snr = "", 0.0, None, 0.0, None, None
+            self.ignored.clear()        # a new Connect searches every port again
+            self.note = ""
+
     def candidates(self):
         want = self.port_of() or "auto"
         if want != "auto":
@@ -215,25 +240,43 @@ class LoraLink(threading.Thread):
     def run(self):
         from .link import port_holder
         while not self.quit.is_set():
-            for dev in self.candidates():
+            if not self.on.wait(0.2):           # Disconnected: open nothing, search for nothing
+                continue
+            devs = self.candidates()
+            if not devs:
+                with self.lock:
+                    self.note = "No LoRa receiver found on this computer"
+            for dev in devs:
                 if self.quit.is_set():
                     return
-                if self.port_of() in ("", "auto") and port_holder(dev):
+                if not self.on.is_set():
+                    break
+                if not port_mod.is_tcp(dev) and self.port_of() in ("", "auto") and port_holder(dev):
                     continue            # someone else's (a console on the payload ESP, ...)
                 self.read(dev)
             self.quit.wait(2)
 
-    def read(self, dev):
+    def open(self, dev):
+        """The receiver: a serial port, or TCP to a simulator's mock receiver (port.py)."""
+        if port_mod.is_tcp(dev):
+            return port_mod.Tcp(dev, timeout=0.5)
         s = serial.Serial()
         s.port, s.baudrate, s.timeout = dev, 115200, 0.5
         s.dtr = s.rts = False           # opening must not reset an ESP32
+        s.open()
+        return s
+
+    def read(self, dev):
         try:
-            s.open()
-        except (serial.SerialException, OSError):
+            s = self.open(dev)
+        except (serial.SerialException, OSError, ValueError) as e:
+            with self.lock:
+                self.note = f"{port_mod.text(dev)}: {e}" if port_mod.is_tcp(dev) else self.note
             return
+        self.s = s
         opened, buf, known = time.time(), b"", False
         try:
-            while not self.quit.is_set():
+            while not self.quit.is_set() and self.on.is_set():
                 try:
                     chunk = s.read(512)
                 except (serial.SerialException, OSError):
@@ -248,6 +291,7 @@ class LoraLink(threading.Thread):
                     with self.lock:
                         self.port = dev
                         self.alive_t = time.time()
+                        self.note = ""
                         f = decode(val[2]) if kind == "pkt" else None
                         if f is not None:
                             self.frame, self.frame_t, self.rssi, self.snr = f, time.time(), val[0], val[1]
@@ -266,9 +310,12 @@ class LoraLink(threading.Thread):
                     break               # receiver went quiet: look for it again
         finally:
             s.close()
+            self.s = None
             with self.lock:
                 if self.port == dev:
                     self.port = ""
+                if port_mod.is_tcp(dev) and self.on.is_set() and not known:
+                    self.note = f"{port_mod.text(dev)} answered, but it is not a LoRa receiver"
 
     LOG_COLS = ("time,seq,lora_rssi_dbm,lora_snr_db,stream,fc_heard,fc_armed,esp_time,drone,on_wifi,wifi_rssi_dbm,"
                 "session,report,poses_hz,delay_p50_ms,delay_p99_ms,delay_max_ms,since_last_ms,raptor_state,raptor_reason,raptor_laps,clock_behind")
@@ -307,15 +354,19 @@ class LoraLink(threading.Thread):
         now = time.time() if now is None else now
         with self.lock:
             port, alive_t, f, ft, rssi, snr = self.port, self.alive_t, self.frame, self.frame_t, self.rssi, self.snr
+            note = self.note
+        linked = self.on.is_set()           # not `on`: that name is the RAPTOR switches, below
         rx = port and now - alive_t < PROBE
         age = now - ft if f else None
         heard = age is not None and age < STALE
-        if not rx:
-            state, text = "off", "No LoRa receiver on this laptop"
+        if not linked:
+            state, text = "off", "Not connected"
+        elif f is not None and not heard:       # before "looking": a payload that stopped is the news,
+            state, text = "bad", f"Payload not heard for {age:.0f} s"   # even if the receiver went quiet too
+        elif not rx:
+            state, text = "warn", note or "Looking for the LoRa receiver"
         elif f is None:
             state, text = "warn", "Receiver ready, payload not heard yet"
-        elif not heard:
-            state, text = "bad", f"Payload not heard for {age:.0f} s"
         else:
             state, text = "good", "Payload heard"
         st = stream_text(f) if f else ""
@@ -342,7 +393,7 @@ class LoraLink(threading.Thread):
             rap = "Switch frames are not reaching the payload yet"
         else:
             rap = ""
-        return {"state": state, "text": text, "port": port.replace("/dev/", "") if rx else "",
+        return {"state": state, "text": text, "on": linked, "port": port_mod.text(port) if rx else "",
                 "log": self.log_path,
                 "raptorNote": rap, "raptorReady": bool(f and heard and f["version"] >= 2),
                 "age": "" if age is None else (f"{age:.1f} s ago" if age < 60 else f"{age / 60:.0f} min ago"),

@@ -1,5 +1,11 @@
-"""This laptop's network interfaces: which there are, what they are connected to, and which one
-reaches the Pis."""
+"""This laptop's network interfaces: which there are, what they are connected to, which one
+reaches the Pis, and bringing a Wi-Fi interface up or down.
+
+Connecting never needs a network name or a password from us: NetworkManager already holds the
+saved connections, so we only ask it to bring a device up (`nmcli device connect`) or down. The
+one profile we name is `castor-wifi`, which the app brings up at start if a Wi-Fi interface is
+free (CASTOR, below).
+"""
 import fcntl
 import os
 import re
@@ -9,6 +15,7 @@ import subprocess
 
 SYS = "/sys/class/net"
 NONE = {"dev": "", "kind": "", "ssid": "", "signal": "--", "ip": "", "state": "off"}
+CASTOR = "castor-wifi"          # the field network: the access point of the ESP32-S3 on the payload
 
 
 def address(dev):
@@ -58,6 +65,92 @@ def interfaces():
     except OSError:
         return []
     return sorted((describe(d) for d in names if os.path.exists(os.path.join(SYS, d, "device"))), key=lambda i: (not i["ip"], "Wi-Fi" not in i["kind"], i["dev"]))
+
+
+def nmcli(args, timeout=30):
+    """Run nmcli. Returns (ok, text): its output when it worked, else the reason it did not."""
+    try:
+        r = subprocess.run(["nmcli"] + args, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        return False, "NetworkManager (nmcli) is not installed"
+    except subprocess.TimeoutExpired:
+        return False, "NetworkManager did not answer in time"
+    except (OSError, subprocess.SubprocessError):
+        return False, "NetworkManager could not be asked"
+    out = (r.stdout if r.returncode == 0 else r.stderr or r.stdout).strip().splitlines()
+    return r.returncode == 0, (out[-1] if out else "")
+
+
+def fields(line, n):
+    """One line of `nmcli -t` split into n fields, with nmcli's backslash escaping undone."""
+    parts, cur = [], ""
+    it = iter(line)
+    for ch in it:
+        if ch == "\\":
+            cur += next(it, "")
+        elif ch == ":" and len(parts) < n - 1:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    parts.append(cur)
+    return parts + [""] * (n - len(parts))
+
+
+def profiles():
+    """Saved Wi-Fi connections as a list of (name, device): device is "" when it is bound to none."""
+    rows = []
+    for line in _lines(["-t", "-f", "NAME,TYPE,DEVICE", "connection", "show"]):
+        name, kind, dev = fields(line, 3)
+        if kind == "802-11-wireless":
+            rows.append((name, dev))
+    return rows
+
+
+def _lines(args, timeout=10):
+    """nmcli's whole output as lines ([] if it failed): nmcli() keeps only the last one."""
+    try:
+        r = subprocess.run(["nmcli"] + args, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return r.stdout.splitlines() if r.returncode == 0 else []
+
+
+def wifi_devices():
+    """Real Wi-Fi interfaces, connected ones first."""
+    return [i for i in interfaces() if "Wi-Fi" in i["kind"]]
+
+
+def up(dev):
+    """Bring this Wi-Fi interface up with whichever saved connection NetworkManager picks for it.
+    Returns "" when it worked, else why not. No network name or password is given here."""
+    if not dev:
+        return "no interface chosen"
+    ok, text = nmcli(["device", "connect", dev])
+    return "" if ok else (text or f"{dev} did not connect")
+
+
+def down(dev):
+    """Disconnect this Wi-Fi interface. Its saved connection is kept, so Connect brings it back."""
+    if not dev:
+        return "no interface chosen"
+    ok, text = nmcli(["device", "disconnect", dev])
+    return "" if ok else (text or f"{dev} did not disconnect")
+
+
+def castor_up():
+    """At start: bring the `castor-wifi` profile up on a Wi-Fi interface that has no address.
+    Returns (done, text). An interface that is already connected is never taken over, so this
+    cannot drop the network the app itself is reached on."""
+    if not any(n == CASTOR for n, _ in profiles()):
+        return False, f"no saved {CASTOR} connection on this computer"
+    if any(i["ssid"] == CASTOR and i["ip"] for i in wifi_devices()):
+        return False, ""                            # already on it
+    free = [i["dev"] for i in wifi_devices() if not i["ip"]]
+    if not free:
+        return False, f"every Wi-Fi interface is in use, so {CASTOR} was left alone"
+    ok, text = nmcli(["connection", "up", CASTOR, "ifname", free[0]])
+    return ok, "" if ok else (text or f"{CASTOR} did not connect")
 
 
 def used(rows, chosen, pi=""):

@@ -18,6 +18,7 @@ import serial
 from serial.tools import list_ports
 
 from . import config, params, qgc, rtcm
+from . import port as port_mod
 from .px4 import mav, Events, mode_name, FIX, LANDED
 
 NDRONES = 4
@@ -365,6 +366,8 @@ class Link:
     # ---- radio reader
     def _open(self, c):
         port = c["radio_port"]
+        if port_mod.is_tcp(port):           # a simulator's mock radio (port.py), maybe on another computer
+            return port, port_mod.Tcp(port)
         if port == "auto":
             ps = radio_ports()
             if not ps:

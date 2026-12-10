@@ -9,7 +9,7 @@ Item {
     readonly property bool rOn: gcs.top.radio.on === true
     Rectangle { id: nav; width: 190; height: parent.height; color: T.toolbar
         Column { y: 10; width: parent.width
-            Repeater { model: ["Base station", "Base radio", "Voice", "Warnings", "Drones", "Program"]
+            Repeater { model: ["Base station", "Base radio", "Simulator", "Voice", "Warnings", "Drones", "Program"]
                 Rectangle { required property string modelData; required property int index; x: 8; width: nav.width - 16; height: 34; radius: 3; color: p.cat === index ? T.button : ma.containsMouse ? T.panel : "transparent"
                     Label_ { x: 12; height: 34; text: modelData; color: p.cat === index ? T.text : T.dim }
                     MouseArea { id: ma; anchors.fill: parent; hoverEnabled: true; onClicked: p.cat = index } } } } }
@@ -50,6 +50,28 @@ Item {
                     SRow { label: "Send ground station heartbeat"; last: true; FactToggle { key: "heartbeat"
                             tip: "Tell the drones a ground station is listening. Some failsafes count on hearing it" } } }
                 Item { Layout.fillHeight: true } }
+            // The simulator stands in for all three links at once, over TCP, so it may run on
+            // another computer. What serves them is castor-main's stack_sim/ground_link.py.
+            ColumnLayout { spacing: 18; Layout.alignment: Qt.AlignTop
+                Section { title: "Connect to"
+                    SRow { label: "Where the drones come from"; last: true
+                        note: gcs.top.anyOn ? "Disconnect first to change this" : "Chosen in the top bar too, beside Connect"
+                        FactCombo { key: "source"; enabled: gcs.top.anyOn !== true; implicitWidth: 250
+                            model: [{ text: "Real hardware", value: "real" }, { text: "Simulator", value: "sim" }]
+                            tip: "Real: the radio and the LoRa receiver on this laptop's USB. Simulator: all three links over TCP" } } }
+                Section { title: "Where the simulator runs"
+                    SRow { label: "Address"; note: "127.0.0.1 when it runs on this computer"
+                        Fact { key: "sim_host"; enabled: gcs.top.anyOn !== true
+                            tip: "The computer running stack_sim's ground_link.py, by name or address" } }
+                    SRow { label: "Base radio port"; Fact { key: "sim_radio_port"; implicitWidth: 100
+                            tip: "Where the mock base radio serves MAVLink. ground_link.py's --radio-port" } }
+                    SRow { label: "LoRa receiver port"; Fact { key: "sim_lora_port"; implicitWidth: 100
+                            tip: "Where the mock ground LoRa receiver serves its lines. ground_link.py's --lora-port" } }
+                    SRow { label: "Corrections port"; last: true; Fact { key: "sim_base_port"; implicitWidth: 100
+                            tip: "Where the mock base station serves RTCM. ground_link.py's --rtcm-port" } } }
+                Label_ { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: T.dim; font.pixelSize: T.small
+                    text: "Real and Simulator are never both connected: every drone's state would come from two places at once and nothing in the window could tell them apart.\n\nStart the simulator, its stacks and ground_link.py first, then press Connect here. Wi-Fi is not part of that button, and the simulator is reached over the network, so bring Wi-Fi up first with its own button in the top bar." }
+                Item { Layout.fillHeight: true } }
             ColumnLayout { spacing: 18; Layout.alignment: Qt.AlignTop
                 Section { title: "Voice"
                     SRow { label: "Speak"; FactCombo { key: "voice_level"; model: [{ text: "Nothing", value: 0 }, { text: "Critical only", value: 1 }, { text: "Important", value: 2 }, { text: "Everything", value: 3 }]
@@ -79,7 +101,9 @@ Item {
             ColumnLayout { spacing: 18; Layout.alignment: Qt.AlignTop
                 Section { title: "Program"
                     SRow { label: "Connect at start"; note: "Reconnects by itself after a drop, until you press Disconnect"
-                        FactToggle { key: "autoconnect"; tip: "Open the base station and the radio as soon as the dashboard starts" } }
+                        FactToggle { key: "autoconnect"; tip: "Open the base station, the radio and the LoRa receiver as soon as the dashboard starts" } }
+                    SRow { label: "Join " + gcs.wifiName + " at start"; note: "Only onto a Wi-Fi interface that has no address, so it never takes over the network this program is reached on"
+                        FactToggle { key: "wifi_connect"; tip: "Bring the saved " + gcs.wifiName + " connection up when the dashboard starts" } }
                     SRow { label: "Log folder"; note: gcs.top.session || gcs.conf.log_dir; last: true } } 
                 Section { title: "QGroundControl (its page here, or another one on this computer)"
                     SRow { label: "Copy telemetry to UDP"; note: gcs.conf.mirror ? gcs.top.qgc || "" : "Also for MAVProxy, which only listens"

@@ -670,7 +670,8 @@ class Fleet:
         self.hosts = hosts if hosts is not None else inventory()
         self.cards = {h["name"]: dict(h, state="off", status="Connecting", containers=[]) for h in self.hosts}
         self.wake = {h["name"]: threading.Event() for h in self.hosts}      # set: probe now (Connect, Refresh)
-        self.wifi, self.changed_wifi = dict(net.NONE, chosen=VIA, all=[]), True
+        self.net_note = ("", "")        # what the Wi-Fi button is doing, or why it failed
+        self.wifi, self.changed_wifi = dict(net.NONE, chosen=VIA, all=[], note="", noteState=""), True
         self.new_logs, self.last = [], {}          # last docker timestamp seen per (host, container)
         self.followers, self.sigs = {}, {}
         self.notes = {}                             # name -> (text, state, time) after an access attempt
@@ -1411,10 +1412,24 @@ class Fleet:
     def look_net(self):
         rows = net.interfaces()
         pi = next((c["ip"] for c in list(self.cards.values()) if c.get("ms") is not None and c.get("ip")), "")
-        w = dict(net.used(rows, VIA, pi), chosen=VIA, all=rows)
+        w = dict(net.used(rows, VIA, pi), chosen=VIA, all=rows, note=self.net_note[0], noteState=self.net_note[1])
         if w != self.wifi:
             with self.lock:
                 self.wifi, self.changed_wifi = w, True
+
+    def wifi_set(self, dev, what):
+        """The top bar's Wi-Fi button, in this process because nmcli takes seconds to answer.
+        `what`: "up", "down", or "castor" for the one profile we name, at start (net.py)."""
+        self.net_note = ((f"Disconnecting {dev}..." if what == "down" else f"Connecting {dev}...")
+                         if what != "castor" else f"Connecting {net.CASTOR}...", "")
+        self.look_net()
+        if what == "castor":
+            done, why = net.castor_up()
+            self.net_note = (why, "warn" if why else "") if not done else (f"On {net.CASTOR}", "good")
+        else:
+            why = net.down(dev) if what == "down" else net.up(dev)
+            self.net_note = (why, "bad") if why else ("", "")
+        self.look_net()
 
     def interface(self, dev):
         """Reach the Pis through this interface from now on ("": as the kernel routes), and look for
@@ -1523,7 +1538,8 @@ class Fleet:
         threading.Thread(target=self.releases, daemon=True).start()
         actions = {"trust": self.trust, "access": self.access, "setup": self.setup, "deploy": self.deploy, "download": self.download, "forget": self.forget, "releases": self.releases,
                    "connect": self.connect, "save_host": self.save_host, "remove_host": self.remove_host,
-                   "interface": self.interface, "switch": self.switch, "delete_image": self.delete_image, "power": self.power, "note": self.set_note, "fc": self.fc_check, "team_add": self.team_add, "team_remove": self.team_remove, "team_write": self.team_write}
+                   "interface": self.interface, "switch": self.switch, "delete_image": self.delete_image, "power": self.power, "note": self.set_note, "fc": self.fc_check, "team_add": self.team_add, "team_remove": self.team_remove, "team_write": self.team_write,
+                   "wifi": self.wifi_set}
         try:
             while True:
                 if select.select([self.conn], [], [], 0.3)[0]:
