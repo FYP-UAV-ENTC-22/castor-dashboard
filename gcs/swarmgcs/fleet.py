@@ -461,10 +461,6 @@ mavlink:
   gcs_endpoints:
     - 127.0.0.1:14550
 
-uwb:
-  enabled: false
-  device: /dev/ttyACM0
-
 zenoh:
   role: drone
   connect: []
