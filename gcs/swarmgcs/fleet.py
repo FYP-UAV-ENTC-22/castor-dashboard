@@ -69,6 +69,7 @@ KNOWN = os.path.join(CONF, "known_hosts")      # host keys trusted from the dash
 TEAM = os.path.join(CONF, "team_keys")
 BEGIN, END = "# castor-dashboard team keys: begin", "# castor-dashboard team keys: end"
 POLL = 5.0          # s between status probes of a connected host
+SAVED = 20.0        # s between asks for the saved Wi-Fi profiles: the list almost never changes
 TRIES = 3           # failed probes in a row before a connected host counts as gone
 TIMEOUT = 12.0      # s before a probe counts as no answer
 PULLS = 6           # tries to copy a release's images to a Pi over a connection that breaks
@@ -671,7 +672,8 @@ class Fleet:
         self.cards = {h["name"]: dict(h, state="off", status="Connecting", containers=[]) for h in self.hosts}
         self.wake = {h["name"]: threading.Event() for h in self.hosts}      # set: probe now (Connect, Refresh)
         self.net_note = ("", "")        # what the Wi-Fi button is doing, or why it failed
-        self.wifi, self.changed_wifi = dict(net.NONE, chosen=VIA, all=[], note="", noteState=""), True
+        self.saved, self.saved_at = [], 0.0        # the saved Wi-Fi profiles, for the two dropdowns
+        self.wifi, self.changed_wifi = dict(net.NONE, chosen=VIA, all=[], saved=[], note="", noteState=""), True
         self.new_logs, self.last = [], {}          # last docker timestamp seen per (host, container)
         self.followers, self.sigs = {}, {}
         self.notes = {}                             # name -> (text, state, time) after an access attempt
@@ -1409,26 +1411,44 @@ class Fleet:
             self.look_net()
             self.stop.wait(POLL)
 
+    def saved_wifi(self):
+        """The saved Wi-Fi profiles, for the two dropdowns. nmcli is asked at most every SAVED
+        seconds: the list almost never changes, and this runs on every poll."""
+        now = time.time()
+        if now - self.saved_at > SAVED:
+            self.saved, self.saved_at = [n for n, _ in net.profiles()], now
+        return self.saved
+
     def look_net(self):
         rows = net.interfaces()
         pi = next((c["ip"] for c in list(self.cards.values()) if c.get("ms") is not None and c.get("ip")), "")
-        w = dict(net.used(rows, VIA, pi), chosen=VIA, all=rows, note=self.net_note[0], noteState=self.net_note[1])
+        w = dict(net.used(rows, VIA, pi), chosen=VIA, all=rows, saved=self.saved_wifi(),
+                 note=self.net_note[0], noteState=self.net_note[1])
         if w != self.wifi:
             with self.lock:
                 self.wifi, self.changed_wifi = w, True
 
-    def wifi_set(self, dev, what):
-        """The top bar's Wi-Fi button, in this process because nmcli takes seconds to answer.
-        `what`: "up", "down", or "castor" for the one profile we name, at start (net.py)."""
-        self.net_note = ((f"Disconnecting {dev}..." if what == "down" else f"Connecting {dev}...")
-                         if what != "castor" else f"Connecting {net.CASTOR}...", "")
+    def wifi_set(self, name, what):
+        """The top bar's Wi-Fi button and its two network dropdowns, in this process because nmcli
+        takes seconds to answer.
+
+        `what`: "up" or "down" with an interface name (the button under the interface list), or
+        "profile" / "off" with a saved network's name (a dropdown), or "castor" for the drones'
+        default network. A dropdown only ever names a profile NetworkManager already holds."""
+        self.net_note = ({"down": f"Disconnecting {name}...", "off": f"Disconnecting {name}...",
+                          "castor": f"Connecting {net.CASTOR}..."}.get(what, f"Connecting {name}..."), "")
         self.look_net()
-        if what == "castor":
-            done, why = net.castor_up()
-            self.net_note = (why, "warn" if why else "") if not done else (f"On {net.CASTOR}", "good")
-        else:
-            why = net.down(dev) if what == "down" else net.up(dev)
+        if what in ("castor", "profile"):
+            want = net.CASTOR if what == "castor" else name
+            done, why = net.profile_up(want)
+            self.net_note = (why, "warn" if why else "") if not done else (f"On {want}", "good")
+        elif what == "off":
+            why = net.profile_down(name)
             self.net_note = (why, "bad") if why else ("", "")
+        else:
+            why = net.down(name) if what == "down" else net.up(name)
+            self.net_note = (why, "bad") if why else ("", "")
+        self.saved_at = 0.0                 # bringing a profile up or down can change the list
         self.look_net()
 
     def interface(self, dev):

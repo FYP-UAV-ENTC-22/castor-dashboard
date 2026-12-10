@@ -1,10 +1,14 @@
 """This laptop's network interfaces: which there are, what they are connected to, which one
 reaches the Pis, and bringing a Wi-Fi interface up or down.
 
-Connecting never needs a network name or a password from us: NetworkManager already holds the
-saved connections, so we only ask it to bring a device up (`nmcli device connect`) or down. The
-one profile we name is `castor-wifi`, which the app brings up at start if a Wi-Fi interface is
-free (CASTOR, below).
+Connecting never needs a password from us: NetworkManager already holds the saved connections, so
+we only ask it to bring a device up (`nmcli device connect`), bring a saved profile up by name
+(`nmcli connection up`), or take one down. A name alone cannot connect anything that is not
+already saved, so nothing here can leak a key.
+
+Two of those profiles are chosen in the app and kept in its settings: the one the base station is
+reached on, and the one the drones are on (`castor-wifi` by default, the access point of the
+ESP32-S3 on the payload). With two adapters both are up at once, each on its own adapter.
 """
 import fcntl
 import os
@@ -138,19 +142,36 @@ def down(dev):
     return "" if ok else (text or f"{dev} did not disconnect")
 
 
-def castor_up():
-    """At start: bring the `castor-wifi` profile up on a Wi-Fi interface that has no address.
-    Returns (done, text). An interface that is already connected is never taken over, so this
-    cannot drop the network the app itself is reached on."""
-    if not any(n == CASTOR for n, _ in profiles()):
-        return False, f"no saved {CASTOR} connection on this computer"
-    if any(i["ssid"] == CASTOR and i["ip"] for i in wifi_devices()):
+def profile_up(name):
+    """Bring a saved Wi-Fi profile up on an interface that has no address. Returns (done, text).
+    An interface that is already connected is never taken over, so this cannot drop the network
+    the app itself is reached on, and it cannot move a network the other dropdown put there.
+
+    Only a saved profile can be named, so there is no password to hold and none to leak."""
+    if not name:
+        return False, ""
+    if not any(n == name for n, _ in profiles()):
+        return False, f"no saved {name} connection on this computer"
+    if any(i["ssid"] == name and i["ip"] for i in wifi_devices()):
         return False, ""                            # already on it
     free = [i["dev"] for i in wifi_devices() if not i["ip"]]
     if not free:
-        return False, f"every Wi-Fi interface is in use, so {CASTOR} was left alone"
-    ok, text = nmcli(["connection", "up", CASTOR, "ifname", free[0]])
-    return ok, "" if ok else (text or f"{CASTOR} did not connect")
+        return False, f"every Wi-Fi interface is in use, so {name} was left alone"
+    ok, text = nmcli(["connection", "up", name, "ifname", free[0]])
+    return ok, "" if ok else (text or f"{name} did not connect")
+
+
+def profile_down(name):
+    """Take a saved Wi-Fi profile down, whichever interface it is on. "" when it worked."""
+    if not name:
+        return "no network chosen"
+    ok, text = nmcli(["connection", "down", name])
+    return "" if ok else (text or f"{name} did not disconnect")
+
+
+def castor_up():
+    """The drones' default network, for a caller that names no profile."""
+    return profile_up(CASTOR)
 
 
 def used(rows, chosen, pi=""):

@@ -215,7 +215,7 @@ def test_control_page(tmp_path, monkeypatch):
     e = QQmlApplicationEngine(); e.rootContext().setContextProperty("gcs", g)
     e.load(QUrl.fromLocalFile(os.path.join(R, "swarmgcs/qml/Main.qml"))); assert e.rootObjects(), warnings
     try:
-        w = e.rootObjects()[0]; w.setProperty("page", 5)
+        w = e.rootObjects()[0]; w.setProperty("page", 0)      # Control, first in the rail
         g.toggle("lora")                # the top bar's Connect: with autoconnect off nothing is open
         assert g.top["lora"]["on"] and g.top["anyOn"] and not g.top["allOn"]
         end = time.time() + 6
@@ -249,3 +249,51 @@ def test_clock_not_synced():
     assert lora.decode(f)["drones"][0]["behind"] is True
     r = lora.drone_row(dict(d, p50=2.0, p99=8.0, max=12.0, behind=False), True, NAMES)
     assert (r["state"], r["link"], r["p99"]) == ("good", "Connected", "8.0 ms")
+
+
+def test_team_frame_and_queue():
+    """The team command frame (0xCC), and that one copy goes out per listening window."""
+    f = lora.team_frame(7, "goal", (1, 3), 2.5, -1.25, 1.0, 90.0)
+    assert len(f) == 13
+    magic, ver, seq, cmd, mask, x, y, z, yaw = struct.unpack("<BBBBBhhhh", f)
+    assert (magic, ver, seq, cmd, mask) == (0xCC, 1, 7, lora.TEAM_CMDS["goal"], 0b101)
+    assert (x, y, z, yaw) == (250, -125, 100, 900)          # cm and tenths of a degree
+    assert lora.team_frame(1, "takeoff")[3] == lora.TEAM_CMDS["takeoff"]
+
+    link = lora.LoraLink(lambda: "auto")                    # never started: only the queue is tested
+    assert not link.team("nonsense")
+    assert link.team("takeoff")
+    lines = [link.team_line() for _ in range(lora.TEAM_REPEAT + 1)]
+    assert lines[-1] == "" and all(line == lines[0] for line in lines[:-1])      # one per window, then none
+    assert lines[0].startswith("TX cc01") and link.view(NAMES)["teamSent"] == lora.TEAM_REPEAT
+    assert link.team("goal", (), 1.0, 2.0, 3.0, 0.0)
+    assert link.view(NAMES)["teamQueued"] == lora.TEAM_REPEAT
+
+
+def test_team_commands_are_refused_on_real_hardware(tmp_path, monkeypatch):
+    """The real payload ESP32 carries the switch frame only, so the panel is for a simulator."""
+    import json
+    from PySide6.QtGui import QGuiApplication
+    monkeypatch.setenv("SWARMGCS_CONFIG", str(tmp_path / "c.json"))
+    (tmp_path / "c.json").write_text(json.dumps({"autoconnect": False, "wifi_connect": False, "source": "real"}))
+    sys.modules.pop("swarmgcs.app", None)
+    from swarmgcs import app as A
+    QGuiApplication.instance() or QGuiApplication([])
+    conn, _other = mp.Pipe()
+    g = A.Bridge(conn)
+    try:
+        assert "simulator only" in g.teamCommand("takeoff")
+        assert "simulator only" in g.teamGoal(0.0, 0.0, 1.0, 0.0)
+        g.setSource("sim")
+        assert g.cfg["source"] == "sim" and g.teamWhy == "Connect first"
+        assert g.teamCommand("takeoff") == "Connect first"
+        g.lora.on.set()                                     # pretend the link is open and the payload heard
+        g.lora.view = lambda names, now=None: dict(g._ctrl, on=True, state="good")
+        g.refreshCtrl()
+        assert g.teamWhy == ""
+        assert g.teamGoal(500.0, 0.0, 1.0, 0.0).startswith("The goal must be within 327 m")
+        assert g.teamGoal(float("nan"), 0.0, 1.0, 0.0) == "The goal must be four numbers"
+        assert g.teamCommand("takeoff") == "" and g.teamGoal(1.0, 2.0, 1.0, 45.0) == ""
+        assert g.lora.view(NAMES)["on"]
+    finally:
+        g.lora.stop()

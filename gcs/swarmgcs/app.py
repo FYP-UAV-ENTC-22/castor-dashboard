@@ -160,7 +160,7 @@ class Bridge(QObject):
         # fleet: host cards and logs from the fleet process (fleet.py), if it runs
         self.fconn, self._fleet, self._fsel, self.fdir, self.fkey = fconn, [], "", "", ""
         self._rels, self._dep = [], ["", ""]        # releases and the deploy status line
-        self._wifi, self.fconf = dict(net.NONE, chosen="", all=[]), ""
+        self._wifi, self.fconf = dict(net.NONE, chosen="", all=[], saved=[]), ""
         self._team = {"keys": [], "note": ["", ""], "own": False}     # team keys and their status line
         self.flogs = collections.defaultdict(list)      # host -> [(time key, clock, src, level, text)], sorted
         self.flog = FleetLog()
@@ -216,6 +216,47 @@ class Bridge(QObject):
         """Control page: drone num's RAPTOR switch. Goes out over LoRa after the next status frame."""
         self.lora.set_raptor(num, on)
         self.refreshCtrl()
+
+    def team_ok(self):
+        """Why a team command cannot be sent now, "" when it can.
+
+        A team command is offered for a simulator alone. The real payload ESP32-S3 carries the
+        RAPTOR switch frame and nothing else (castor-payload/main/lora_link.cpp), so there is no
+        path to the real drones, and this program does not arm or fly real aircraft."""
+        if self.cfg["source"] != "sim":
+            return "Team commands go to a simulator only. The payload's radio does not carry them yet"
+        if not self._ctrl["on"]:
+            return "Connect first"
+        if self._ctrl["state"] != "good":
+            return "The payload is not heard yet"
+        return ""
+
+    @Slot(str, result=str)
+    def teamCommand(self, what):
+        """Control page: one team command to every drone. "" when it was sent, else why not."""
+        why = self.team_ok()
+        if why:
+            return why
+        if not self.lora.team(what):
+            return f"{what} is not a team command"
+        self.msgs.add([(time.time(), "GCS", 6, f"Team command sent: {what}")])
+        self.refreshCtrl()
+        return ""
+
+    @Slot(float, float, float, float, result=str)
+    def teamGoal(self, x, y, z, yaw_deg):
+        """Control page: a payload goal in the world frame, metres and degrees. "" when it was sent."""
+        why = self.team_ok()
+        if why:
+            return why
+        if not all(math.isfinite(v) for v in (x, y, z, yaw_deg)):
+            return "The goal must be four numbers"
+        if not -327.0 <= x <= 327.0 or not -327.0 <= y <= 327.0 or not -327.0 <= z <= 327.0:
+            return "The goal must be within 327 m of the datum: the frame carries centimetres in an int16"
+        self.lora.team("goal", (), x, y, z, yaw_deg)
+        self.msgs.add([(time.time(), "GCS", 6, f"Payload goal sent: {x:.2f} {y:.2f} {z:.2f} m, yaw {yaw_deg:.0f}")])
+        self.refreshCtrl()
+        return ""
 
     # ---- feed
     def recv(self):
@@ -775,6 +816,25 @@ class Bridge(QObject):
             return self.msgs.add([(time.time(), "GCS", 4, "No network interface to connect: choose one first")])
         self.fsend("wifi", dev, "down" if w.get("ip") else "up")
 
+    @Slot(str, str)
+    def setWifiFor(self, which, name):
+        """One of the top bar's two network dropdowns: the base station's network, or the drones'.
+        The name is a saved NetworkManager profile, so no password passes through here. Choosing a
+        network also brings it up, on an interface that has no address; "" only clears the choice
+        and takes that network down."""
+        key = {"base": "wifi_base", "drones": "wifi_drones"}.get(which)
+        if key is None:
+            return
+        was = self.cfg[key]
+        if name == was:
+            return
+        self.keep(key, name)
+        self.cfgChanged.emit()
+        if name:
+            self.fsend("wifi", name, "profile")
+        elif was:
+            self.fsend("wifi", was, "off")
+
     @Slot(str)
     def setSource(self, src):
         """Real hardware, or a simulator's mock links. Not while anything is connected: the links
@@ -786,6 +846,7 @@ class Bridge(QObject):
                                    "Disconnect before changing between real hardware and the simulator")])
         self.keep("source", src)
         self.cfgChanged.emit()
+        self.ctrlChanged.emit()         # the team panel is offered for a simulator alone
         self.send("config", config.effective(self.cfg))
         self.refresh()
 
@@ -864,6 +925,9 @@ class Bridge(QObject):
     top = Property("QVariantMap", lambda s: s._top, notify=topChanged)
     rtcmRows = Property("QVariantList", lambda s: s._rtcm, notify=rtcmChanged)
     conf = Property("QVariantMap", lambda s: s.cfg, notify=cfgChanged)
+    # Why the Control page's team panel is off, "" when it is on. One source of truth: the
+    # slots refuse for the same reason, so a stale button cannot send anything.
+    teamWhy = Property(str, lambda s: s.team_ok(), notify=ctrlChanged)
     ports = Property("QVariantList", lambda s: s._ports, notify=portsChanged)
     drones = Property("QVariantList", lambda s: s._drones, constant=True)
     terms = Property(QObject, lambda s: s._terms, constant=True)
@@ -923,7 +987,11 @@ def main():
         proc.join(3)
         sys.exit(1)
     if bridge.cfg["wifi_connect"]:
-        bridge.fsend("wifi", "", "castor")      # castor-wifi, only onto a Wi-Fi interface with no address
+        # The two networks chosen in the top bar, drones first: each goes onto a Wi-Fi interface
+        # that has no address, so neither can drop the network this laptop is already reached on.
+        for key in ("wifi_drones", "wifi_base"):
+            if bridge.cfg[key]:
+                bridge.fsend("wifi", bridge.cfg[key], "profile")
     if bridge.cfg["autoconnect"]:
         bridge.send("connect", config.effective(bridge.cfg), ["base", "radio"])
         bridge.lora.connect()

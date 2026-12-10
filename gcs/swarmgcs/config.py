@@ -20,7 +20,12 @@ DEFAULTS = {
     "desk_limit": 4, "desk_photo": False,       # the Pis' desktops: Mbit/s at most (0: no limit), JPEG instead of exact pictures
     "interface": "",                    # network interface that reaches the Pis; "": as the kernel routes
     "lora_port": "auto",                # ground LoRa receiver (firmware/lora_ground); "auto": found by its ALIVE line
-    "wifi_connect": True,               # at start, bring net.CASTOR up on a Wi-Fi interface that has none
+    "wifi_connect": True,               # at start, bring the two networks below up, each on a free interface
+    # The two saved Wi-Fi profiles the app brings up, chosen in the top bar's Wi-Fi dropdowns. Only
+    # a name is kept: the key stays in NetworkManager, so this file never holds a Wi-Fi password.
+    # With two adapters both are up at once, each on its own. "" means "leave that one alone".
+    "wifi_base": "",                    # the network the base station is reached on
+    "wifi_drones": "castor-wifi",       # the network the drones and the payload are on
     # Real hardware, or a simulator's mock links (effective(), below). Never both at once: the
     # drones' state would come from two places and nothing could tell them apart.
     "source": "real",

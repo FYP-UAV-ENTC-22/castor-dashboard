@@ -1,10 +1,12 @@
 import QtQuick
 import QtQuick.Layouts
 import "."
-// Control panel. For now one small card: each drone's pose link to the payload, as the payload's
-// ESP reports it over LoRa (lora.py). The space below is kept for what comes later.
+// Control panel, the first page: the team's mission, each drone's pose link to the payload as the
+// payload's ESP reports it over LoRa (lora.py), and the RAPTOR figure 8.
 Item {
     readonly property var c: gcs.ctrl
+    property string note: ""                    // what the last button did, or why it could not
+    property string noteState: ""
     // The Link column is as wide as its longest text, and the card as wide as its widest line, up to
     // the page's width (then the text ends in "…").
     readonly property string longest: c.drones.reduce((a, d) => d.link.length > a.length ? d.link : a, "")
@@ -18,7 +20,58 @@ Item {
                                  ["Delay p99", 80, "Delay of the pose on the way to this drone: all but the worst hundredth are under this"],
                                  ["Delay max", 80, "The worst delay of a pose on the way to this drone"]]
     readonly property real tableW: cols.reduce((a, k) => a + k[1], 0)
+    function ran(why) { note = why || "Sent"; noteState = why ? "bad" : "good" }
     ColumnLayout { anchors { left: parent.left; top: parent.top; margins: 8 } spacing: 8
+        // The team's mission. The buttons send /team/command and /team/goal through the payload's
+        // radio, which today means a simulator: the real payload ESP32-S3 carries the RAPTOR
+        // switch frame and nothing else, so gcs.teamWhy turns the panel off for Real hardware.
+        // This page never arms or flies a real aircraft.
+        Rectangle { Layout.preferredWidth: Math.min(maxW, Math.max(600, mhead.implicitWidth)) + 24
+            implicitHeight: mcol.implicitHeight + 16; color: T.panel; radius: 3; border.color: T.line
+            ColumnLayout { id: mcol; anchors { fill: parent; margins: 8; leftMargin: 12; rightMargin: 12 } spacing: 6
+                readonly property bool go: gcs.teamWhy === ""
+                RowLayout { id: mhead; Layout.fillWidth: true; spacing: 8
+                    Label_ { text: "Team"; font.pixelSize: T.head; font.weight: Font.DemiBold }
+                    Label_ { text: gcs.top.source === "sim" ? "Simulator" : "Real hardware"; color: T.dim; font.pixelSize: T.small }
+                    Label_ { Layout.fillWidth: true; Layout.minimumWidth: 0; text: note; color: noteState ? T.state(noteState) : T.dim; font.pixelSize: T.small } }
+                Label_ { visible: !mcol.go; Layout.fillWidth: true; Layout.minimumWidth: 0; wrapMode: Text.WordWrap
+                    text: gcs.teamWhy; color: T.dim; font.pixelSize: T.small }
+                Rectangle { Layout.fillWidth: true; height: 1; color: T.line }
+                RowLayout { Layout.fillWidth: true; spacing: 6
+                    Btn { text: "Preflight"; Layout.preferredWidth: 92; enabled: mcol.go
+                        tip: "IDLE to PREFLIGHT: the supervisor's checks, before anything is armed"
+                        onClicked: ran(gcs.teamCommand("preflight")) }
+                    // Take off and Land ask once more, as everything that moves a vehicle does here.
+                    ConfirmBtn { label: "Take off"; Layout.preferredWidth: 92; enabled: mcol.go; primary: true
+                        tip: "Arm, climb to the take-off height, then hand over to RAPTOR. Every drone"
+                        onConfirmed: ran(gcs.teamCommand("takeoff")) }
+                    ConfirmBtn { label: "Land"; Layout.preferredWidth: 92; enabled: mcol.go
+                        tip: "Stop the policy and land. Every drone"
+                        onConfirmed: ran(gcs.teamCommand("land")) }
+                    Btn { text: "Abort"; Layout.preferredWidth: 92; enabled: mcol.go
+                        tip: "PREFLIGHT or READY back to IDLE. It does not stop a drone that is already flying"
+                        onClicked: ran(gcs.teamCommand("abort")) }
+                    Btn { text: "Reset"; Layout.preferredWidth: 92; enabled: mcol.go
+                        tip: "Clear a latched EMERGENCY, once every vehicle is disarmed"
+                        onClicked: ran(gcs.teamCommand("reset")) }
+                    Item { Layout.fillWidth: true; Layout.minimumWidth: 0 } }
+                Rectangle { Layout.fillWidth: true; height: 1; color: T.line }
+                RowLayout { Layout.fillWidth: true; spacing: 6
+                    Label_ { text: "Payload goal"; color: T.dim; Layout.preferredWidth: 84 }
+                    Label_ { text: "x"; color: T.dim; font.pixelSize: T.small }
+                    Field { id: gx; Layout.preferredWidth: 60; implicitWidth: 60; text: "0.0"; enabled: mcol.go; tip: "East of the datum, metres" }
+                    Label_ { text: "y"; color: T.dim; font.pixelSize: T.small }
+                    Field { id: gy; Layout.preferredWidth: 60; implicitWidth: 60; text: "0.0"; enabled: mcol.go; tip: "North of the datum, metres" }
+                    Label_ { text: "z"; color: T.dim; font.pixelSize: T.small }
+                    Field { id: gz; Layout.preferredWidth: 60; implicitWidth: 60; text: "1.0"; enabled: mcol.go; tip: "Above the datum, metres. The policy was trained for 0.5 m to 1.5 m" }
+                    Label_ { text: "yaw"; color: T.dim; font.pixelSize: T.small }
+                    Field { id: gyaw; Layout.preferredWidth: 60; implicitWidth: 60; text: "0"; enabled: mcol.go; tip: "Payload heading, degrees" }
+                    Btn { text: "Send goal"; Layout.preferredWidth: 92; enabled: mcol.go
+                        tip: "The payload's goal in the world frame. It is taken only once the team is READY, with the payload lifted"
+                        onClicked: ran(gcs.teamGoal(parseFloat(gx.text), parseFloat(gy.text), parseFloat(gz.text), parseFloat(gyaw.text))) }
+                    Item { Layout.fillWidth: true; Layout.minimumWidth: 0 } }
+                Label_ { visible: c.teamQueued > 0; Layout.fillWidth: true; Layout.minimumWidth: 0; color: T.dim; font.pixelSize: T.small
+                    text: c.teamQueued + " command frame(s) waiting for the payload's listening window" } } }
         Rectangle { Layout.preferredWidth: Math.min(maxW, Math.max(600, tableW, head.implicitWidth, streamL.implicitWidth)) + 24; implicitHeight: col.implicitHeight + 16; color: T.panel; radius: 3; border.color: T.line
             ColumnLayout { id: col; anchors { fill: parent; margins: 8; leftMargin: 12; rightMargin: 12 } spacing: 4
                 RowLayout { id: head; Layout.fillWidth: true; spacing: 8

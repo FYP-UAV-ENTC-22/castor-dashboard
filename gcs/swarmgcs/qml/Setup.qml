@@ -103,7 +103,7 @@ Item {
                     SRow { label: "Connect at start"; note: "Reconnects by itself after a drop, until you press Disconnect"
                         FactToggle { key: "autoconnect"; tip: "Open the base station, the radio and the LoRa receiver as soon as the dashboard starts" } }
                     SRow { label: "Join " + gcs.wifiName + " at start"; note: "Only onto a Wi-Fi interface that has no address, so it never takes over the network this program is reached on"
-                        FactToggle { key: "wifi_connect"; tip: "Bring the saved " + gcs.wifiName + " connection up when the dashboard starts" } }
+                        FactToggle { key: "wifi_connect"; tip: "Bring the two networks chosen in the top bar's Wi-Fi dropdowns up when the dashboard starts" } }
                     SRow { label: "Log folder"; note: gcs.top.session || gcs.conf.log_dir; last: true } } 
                 Section { title: "QGroundControl (its page here, or another one on this computer)"
                     SRow { label: "Copy telemetry to UDP"; note: gcs.conf.mirror ? gcs.top.qgc || "" : "Also for MAVProxy, which only listens"

@@ -16,6 +16,10 @@ Item {
     property string ask: ""
     property string chosen: ""
     signal chose(string value)
+    // more dropdowns under that one, each a short list: [{ key, ask, chosen, choices: [{value, text}] }].
+    // They answer through picked(), so one popup can hold several questions.
+    property var picks: []
+    signal picked(string key, string value)
     readonly property bool over: gcs.qgc.window !== null      // QGroundControl's window would cover it
     width: r.implicitWidth + 18; height: parent ? parent.height : 44
     function labelClicked() { pop.visible ? pop.close() : pop.open() }
@@ -47,5 +51,13 @@ Item {
                         MouseArea { anchors.fill: parent; onClicked: o.labelClicked() }
                         Label_ { x: 10; y: 4; height: 17; width: o.width - 20; text: o.modelData.text; color: o.modelData.off ? T.dim : T.text }
                         Label_ { x: 10; y: 21; height: 15; width: o.width - 20; text: o.modelData.note; color: o.on ? T.text : T.dim; font.pixelSize: T.small } } } }
-            Btn { visible: i.action !== ""; text: i.action; width: parent.width; onClicked: i.act() } } }
+            Btn { visible: i.action !== ""; text: i.action; width: parent.width; onClicked: i.act() }
+            Repeater { model: i.picks
+                Column { required property var modelData; width: 312; spacing: 4
+                    readonly property int at: Math.max(0, modelData.choices.findIndex(c => c.value === modelData.chosen))
+                    Rectangle { width: parent.width; height: 1; color: T.line }
+                    Label_ { text: modelData.ask; font.weight: Font.DemiBold }
+                    Combo { width: parent.width; implicitWidth: parent.width; tip: modelData.tip || ""
+                        model: modelData.choices; currentIndex: parent.at
+                        onActivated: { i.picked(modelData.key, currentValue); currentIndex = Qt.binding(() => parent.at) } } } } } }
 }
