@@ -53,7 +53,7 @@ def test_faults_through_ui(tmp_path, monkeypatch):
         assert json.load(open(cfgp))["batt_warn"] == 14.6 and os.stat(cfgp).st_mode & 0o777 == 0o600
         assert g.top["qgc"] == "Not connected" and g.saveCfg({"qgc": 4}) and g.saveCfg({"qgc": 2}) == "" and json.load(open(cfgp))["qgc"] == 2
         g.sendId(1107, False); until(lambda: any(x["id"] == 1107 and not x["sent"] for x in g.rtcmRows))
-        for pg in (1, 2, 0):
+        for pg in (2, 7, 1):                     # RTK, Setup, Fly
             e.rootObjects()[0].setProperty("page", pg); app.processEvents()
         g.mark("takeoff"); until(lambda: said("Mark: takeoff"))
         g.connectAll(); until(lambda: g.top["base"]["state"] == "off" and g.top["radio"]["state"] == "off")

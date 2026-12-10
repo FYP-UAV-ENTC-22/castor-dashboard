@@ -25,6 +25,7 @@ are off, so the drones see the switch go off. The ESP passes it on to the drones
 castor-main's raptor8 flies the 8. The switches start off every time the app starts.
 """
 
+import collections
 import os
 import struct
 import threading
@@ -33,8 +34,13 @@ import time
 import serial
 from serial.tools import list_ports
 
+from . import port as port_mod
+
 MAGIC, VERSIONS = 0xCA, (1, 2)
 SWITCH_MAGIC = 0xCB
+TEAM_MAGIC = 0xCC               # a team command up to the payload; simulator only, see team_frame()
+TEAM_CMDS = {"preflight": 1, "abort": 2, "reset": 3, "takeoff": 4, "land": 5, "goal": 6}
+TEAM_REPEAT = 3                 # how many listening windows one command is put into, against loss
 ESPRESSIF = 0x303A
 ALIVE = "ALIVE castor-lora-ground"
 STALE = 5.0             # s without a frame: the payload is not heard
@@ -74,13 +80,33 @@ def decode(data: bytes):
     return out
 
 
-def switch_frame(seq, on):
-    """The RAPTOR switch frame for the drones numbered in `on`."""
+def mask_of(on):
+    """Drone numbers as the frames carry them: bit 0 is drone 1."""
     mask = 0
     for n in on:
         if 1 <= n <= 8:
             mask |= 1 << (n - 1)
-    return bytes([SWITCH_MAGIC, 1, seq & 0xFF, mask])
+    return mask
+
+
+def switch_frame(seq, on):
+    """The RAPTOR switch frame for the drones numbered in `on`."""
+    return bytes([SWITCH_MAGIC, 1, seq & 0xFF, mask_of(on)])
+
+
+def team_frame(seq, cmd, on=(), x=0.0, y=0.0, z=0.0, yaw_deg=0.0):
+    """A team command frame: take off, land, a goal, or one of the three state commands.
+
+    13 bytes, little endian: 0xCC, version 1, seq, command (TEAM_CMDS), the drones it is for (0 =
+    every drone), then x, y, z in cm and yaw in tenths of a degree, all int16, used by "goal"
+    alone. Sent only when somebody presses a button, so it costs no steady airtime.
+
+    **The real payload ESP32-S3 does not carry this frame yet** (castor-payload reads 0xCB only),
+    so the dashboard offers the panel for a simulator alone; `stack_sim/payload_esp.py` answers
+    it. Whether the real firmware should relay it is an open question in dev-docs."""
+    i16 = lambda v: max(-32768, min(32767, int(round(v))))
+    return struct.pack("<BBBBBhhhh", TEAM_MAGIC, 1, seq & 0xFF, TEAM_CMDS[cmd], mask_of(on),
+                       i16(x * 100), i16(y * 100), i16(z * 100), i16(yaw_deg * 10))
 
 
 # castor_interfaces/RaptorState
@@ -179,11 +205,16 @@ class LoraLink(threading.Thread):
         self.log_file, self.log_path = None, ""
         self.lock = threading.Lock()
         self.quit = threading.Event()
+        self.on = threading.Event()     # Connect/Disconnect: nothing is opened or searched for while clear
+        self.note = ""                  # why it is not connected, for the window
+        self.s = None                   # the open port, so Disconnect can close it from the window's thread
         self.port, self.alive_t, self.frame, self.frame_t, self.rssi, self.snr = "", 0.0, None, 0.0, None, None
         self.ignored = set()            # (device, serial number) that did not answer as a receiver
         self.raptor_on = set()          # drone numbers whose RAPTOR switch is on (never saved)
         self.switch_seq = 0
         self.switch_sent_t = 0.0
+        self.team_seq, self.team_sent = 0, 0
+        self.team_q = collections.deque()       # team command lines, one per listening window
 
     def set_raptor(self, num, on):
         with self.lock:
@@ -196,8 +227,51 @@ class LoraLink(threading.Thread):
             self.switch_sent_t = time.time()
             return "TX " + switch_frame(self.switch_seq, self.raptor_on).hex() + "\n"
 
+    def team(self, cmd, on=(), x=0.0, y=0.0, z=0.0, yaw_deg=0.0):
+        """Queue a team command. True when it was queued, False when `cmd` is not one.
+
+        It goes out in the next TEAM_REPEAT listening windows, one copy each, so a single lost
+        frame does not lose the command. The other side ignores a sequence number it has already
+        acted on, so the repeats are safe."""
+        if cmd not in TEAM_CMDS:
+            return False
+        with self.lock:
+            self.team_seq = (self.team_seq + 1) & 0xFF
+            line = "TX " + team_frame(self.team_seq, cmd, on, x, y, z, yaw_deg).hex() + "\n"
+            for _ in range(TEAM_REPEAT):
+                self.team_q.append(line)
+        return True
+
+    def team_line(self):
+        """The next queued team command, or "" when none waits. One per listening window."""
+        with self.lock:
+            if not self.team_q:
+                return ""
+            self.team_sent += 1
+            return self.team_q.popleft()
+
     def stop(self):
         self.quit.set()
+
+    def connect(self):
+        """Connect (top bar, with the base and the radio). Opening and searching happen in the thread."""
+        with self.lock:
+            self.note = ""
+        self.on.set()
+
+    def disconnect(self):
+        """Disconnect: close the port, forget the last frame, and search for nothing until Connect."""
+        self.on.clear()
+        s = self.s
+        if s is not None:
+            try:
+                s.close()               # the read in the thread returns at once
+            except OSError:
+                pass
+        with self.lock:
+            self.port, self.alive_t, self.frame, self.frame_t, self.rssi, self.snr = "", 0.0, None, 0.0, None, None
+            self.ignored.clear()        # a new Connect searches every port again
+            self.note = ""
 
     def candidates(self):
         want = self.port_of() or "auto"
@@ -215,25 +289,43 @@ class LoraLink(threading.Thread):
     def run(self):
         from .link import port_holder
         while not self.quit.is_set():
-            for dev in self.candidates():
+            if not self.on.wait(0.2):           # Disconnected: open nothing, search for nothing
+                continue
+            devs = self.candidates()
+            if not devs:
+                with self.lock:
+                    self.note = "No LoRa receiver found on this computer"
+            for dev in devs:
                 if self.quit.is_set():
                     return
-                if self.port_of() in ("", "auto") and port_holder(dev):
+                if not self.on.is_set():
+                    break
+                if not port_mod.is_tcp(dev) and self.port_of() in ("", "auto") and port_holder(dev):
                     continue            # someone else's (a console on the payload ESP, ...)
                 self.read(dev)
             self.quit.wait(2)
 
-    def read(self, dev):
+    def open(self, dev):
+        """The receiver: a serial port, or TCP to a simulator's mock receiver (port.py)."""
+        if port_mod.is_tcp(dev):
+            return port_mod.Tcp(dev, timeout=0.5)
         s = serial.Serial()
         s.port, s.baudrate, s.timeout = dev, 115200, 0.5
         s.dtr = s.rts = False           # opening must not reset an ESP32
+        s.open()
+        return s
+
+    def read(self, dev):
         try:
-            s.open()
-        except (serial.SerialException, OSError):
+            s = self.open(dev)
+        except (serial.SerialException, OSError, ValueError) as e:
+            with self.lock:
+                self.note = f"{port_mod.text(dev)}: {e}" if port_mod.is_tcp(dev) else self.note
             return
+        self.s = s
         opened, buf, known = time.time(), b"", False
         try:
-            while not self.quit.is_set():
+            while not self.quit.is_set() and self.on.is_set():
                 try:
                     chunk = s.read(512)
                 except (serial.SerialException, OSError):
@@ -248,6 +340,7 @@ class LoraLink(threading.Thread):
                     with self.lock:
                         self.port = dev
                         self.alive_t = time.time()
+                        self.note = ""
                         f = decode(val[2]) if kind == "pkt" else None
                         if f is not None:
                             self.frame, self.frame_t, self.rssi, self.snr = f, time.time(), val[0], val[1]
@@ -256,6 +349,9 @@ class LoraLink(threading.Thread):
                     if f is not None and f["version"] >= 2:
                         try:            # answer at once: the payload listens until its next frame
                             s.write(self.switch_line().encode())
+                            team = self.team_line()
+                            if team:
+                                s.write(team.encode())
                         except (serial.SerialException, OSError):
                             break
                 if not known and time.time() - opened > PROBE:
@@ -266,9 +362,12 @@ class LoraLink(threading.Thread):
                     break               # receiver went quiet: look for it again
         finally:
             s.close()
+            self.s = None
             with self.lock:
                 if self.port == dev:
                     self.port = ""
+                if port_mod.is_tcp(dev) and self.on.is_set() and not known:
+                    self.note = f"{port_mod.text(dev)} answered, but it is not a LoRa receiver"
 
     LOG_COLS = ("time,seq,lora_rssi_dbm,lora_snr_db,stream,fc_heard,fc_armed,esp_time,drone,on_wifi,wifi_rssi_dbm,"
                 "session,report,poses_hz,delay_p50_ms,delay_p99_ms,delay_max_ms,since_last_ms,raptor_state,raptor_reason,raptor_laps,clock_behind")
@@ -307,15 +406,19 @@ class LoraLink(threading.Thread):
         now = time.time() if now is None else now
         with self.lock:
             port, alive_t, f, ft, rssi, snr = self.port, self.alive_t, self.frame, self.frame_t, self.rssi, self.snr
+            note = self.note
+        linked = self.on.is_set()           # not `on`: that name is the RAPTOR switches, below
         rx = port and now - alive_t < PROBE
         age = now - ft if f else None
         heard = age is not None and age < STALE
-        if not rx:
-            state, text = "off", "No LoRa receiver on this laptop"
+        if not linked:
+            state, text = "off", "Not connected"
+        elif f is not None and not heard:       # before "looking": a payload that stopped is the news,
+            state, text = "bad", f"Payload not heard for {age:.0f} s"   # even if the receiver went quiet too
+        elif not rx:
+            state, text = "warn", note or "Looking for the LoRa receiver"
         elif f is None:
             state, text = "warn", "Receiver ready, payload not heard yet"
-        elif not heard:
-            state, text = "bad", f"Payload not heard for {age:.0f} s"
         else:
             state, text = "good", "Payload heard"
         st = stream_text(f) if f else ""
@@ -342,7 +445,7 @@ class LoraLink(threading.Thread):
             rap = "Switch frames are not reaching the payload yet"
         else:
             rap = ""
-        return {"state": state, "text": text, "port": port.replace("/dev/", "") if rx else "",
+        return {"state": state, "text": text, "on": linked, "port": port_mod.text(port) if rx else "",
                 "log": self.log_path,
                 "raptorNote": rap, "raptorReady": bool(f and heard and f["version"] >= 2),
                 "age": "" if age is None else (f"{age:.1f} s ago" if age < 60 else f"{age / 60:.0f} min ago"),
@@ -350,4 +453,5 @@ class LoraLink(threading.Thread):
                 "stream": st,
                 "fc": "" if f is None else ("Armed" if f["armed"] else "Disarmed") if f["fc"] else "Not heard",
                 "time": "" if f is None else ("GPS" if f["gps_time"] else "Real" if f["time_real"] else "ESP's own clock"),
+                "teamQueued": len(self.team_q), "teamSent": self.team_sent,
                 "drones": rows}

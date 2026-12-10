@@ -20,6 +20,17 @@ DEFAULTS = {
     "desk_limit": 4, "desk_photo": False,       # the Pis' desktops: Mbit/s at most (0: no limit), JPEG instead of exact pictures
     "interface": "",                    # network interface that reaches the Pis; "": as the kernel routes
     "lora_port": "auto",                # ground LoRa receiver (firmware/lora_ground); "auto": found by its ALIVE line
+    "wifi_connect": True,               # at start, bring the two networks below up, each on a free interface
+    # The two saved Wi-Fi profiles the app brings up, chosen in the top bar's Wi-Fi dropdowns. Only
+    # a name is kept: the key stays in NetworkManager, so this file never holds a Wi-Fi password.
+    # With two adapters both are up at once, each on its own. "" means "leave that one alone".
+    "wifi_base": "",                    # the network the base station is reached on
+    "wifi_drones": "castor-wifi",       # the network the drones and the payload are on
+    # Real hardware, or a simulator's mock links (effective(), below). Never both at once: the
+    # drones' state would come from two places and nothing could tell them apart.
+    "source": "real",
+    "sim_host": "127.0.0.1",            # where ground_link.py runs: this computer, or another one
+    "sim_radio_port": 7510, "sim_lora_port": 7511, "sim_base_port": 7512,
     "log_dir": os.path.join(DATA, "logs") if DATA else
                os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs"),
 }
@@ -34,6 +45,20 @@ def load(path=PATH):
     if STATE and not os.path.abspath(str(c["log_dir"])).startswith(os.path.abspath(STATE) + os.sep):
         c["log_dir"] = DEFAULTS["log_dir"]      # a native path is not mounted in the container
     return c
+
+
+def effective(c):
+    """The settings with the three links pointed at whatever `source` says, so everything below
+    this function sees one kind of address. With `source` "real" nothing changes: the radio and
+    the LoRa receiver are serial ports and the base is its own server. With "sim" all three
+    become TCP to `sim_host`, where castor-main's `stack_sim/ground_link.py` serves the mock base
+    radio, the mock LoRa receiver and a correction stream."""
+    if c.get("source") != "sim":
+        return dict(c)
+    h = str(c["sim_host"]).strip() or "127.0.0.1"
+    return dict(c, base_host=h, base_port=int(c["sim_base_port"]),
+                radio_port=f"tcp://{h}:{int(c['sim_radio_port'])}",
+                lora_port=f"tcp://{h}:{int(c['sim_lora_port'])}")
 
 
 def save(c, path=PATH):

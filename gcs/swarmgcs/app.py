@@ -160,14 +160,15 @@ class Bridge(QObject):
         # fleet: host cards and logs from the fleet process (fleet.py), if it runs
         self.fconn, self._fleet, self._fsel, self.fdir, self.fkey = fconn, [], "", "", ""
         self._rels, self._dep = [], ["", ""]        # releases and the deploy status line
-        self._wifi, self.fconf = dict(net.NONE, chosen="", all=[]), ""
+        self._wifi, self.fconf = dict(net.NONE, chosen="", all=[], saved=[]), ""
         self._team = {"keys": [], "note": ["", ""], "own": False}     # team keys and their status line
         self.flogs = collections.defaultdict(list)      # host -> [(time key, clock, src, level, text)], sorted
         self.flog = FleetLog()
         if fconn is not None:
             self.fnt = QSocketNotifier(fconn.fileno(), QSocketNotifier.Read, self)
             self.fnt.activated.connect(self.recvFleet)
-        self._top, self._rtcm, self._ports = {"base": {}, "radio": {}, "rtcm": {}}, [], []
+        self._top, self._rtcm, self._ports = {"base": {}, "radio": {}, "rtcm": {}, "lora": {},
+                                              "anyOn": False, "allOn": False}, [], []
         self.msgs = Messages()
         self.proxy = Filter()
         self.proxy.setSourceModel(self.msgs)
@@ -193,8 +194,9 @@ class Bridge(QObject):
         self.vtick = QTimer(self, interval=100)
         self.vtick.timeout.connect(self.speak)
         self.vtick.start()
-        # control panel: the payload's status over LoRa (lora.py), read in its own thread
-        self.lora = lora.LoraLink(lambda: self.cfg.get("lora_port", "auto"), lambda: self.cfg.get("log_dir", ""))
+        # control panel: the payload's status over LoRa (lora.py), read in its own thread. The port
+        # follows `source`, so Simulator points it at the mock receiver (config.effective).
+        self.lora = lora.LoraLink(lambda: config.effective(self.cfg)["lora_port"], lambda: self.cfg.get("log_dir", ""))
         self._ctrl = self.lora.view(self.cfg["names"])
         self.lora.start()
         self.ctick = QTimer(self, interval=500)
@@ -214,6 +216,47 @@ class Bridge(QObject):
         """Control page: drone num's RAPTOR switch. Goes out over LoRa after the next status frame."""
         self.lora.set_raptor(num, on)
         self.refreshCtrl()
+
+    def team_ok(self):
+        """Why a team command cannot be sent now, "" when it can.
+
+        A team command is offered for a simulator alone. The real payload ESP32-S3 carries the
+        RAPTOR switch frame and nothing else (castor-payload/main/lora_link.cpp), so there is no
+        path to the real drones, and this program does not arm or fly real aircraft."""
+        if self.cfg["source"] != "sim":
+            return "Team commands go to a simulator only. The payload's radio does not carry them yet"
+        if not self._ctrl["on"]:
+            return "Connect first"
+        if self._ctrl["state"] != "good":
+            return "The payload is not heard yet"
+        return ""
+
+    @Slot(str, result=str)
+    def teamCommand(self, what):
+        """Control page: one team command to every drone. "" when it was sent, else why not."""
+        why = self.team_ok()
+        if why:
+            return why
+        if not self.lora.team(what):
+            return f"{what} is not a team command"
+        self.msgs.add([(time.time(), "GCS", 6, f"Team command sent: {what}")])
+        self.refreshCtrl()
+        return ""
+
+    @Slot(float, float, float, float, result=str)
+    def teamGoal(self, x, y, z, yaw_deg):
+        """Control page: a payload goal in the world frame, metres and degrees. "" when it was sent."""
+        why = self.team_ok()
+        if why:
+            return why
+        if not all(math.isfinite(v) for v in (x, y, z, yaw_deg)):
+            return "The goal must be four numbers"
+        if not -327.0 <= x <= 327.0 or not -327.0 <= y <= 327.0 or not -327.0 <= z <= 327.0:
+            return "The goal must be within 327 m of the datum: the frame carries centimetres in an int16"
+        self.lora.team("goal", (), x, y, z, yaw_deg)
+        self.msgs.add([(time.time(), "GCS", 6, f"Payload goal sent: {x:.2f} {y:.2f} {z:.2f} m, yaw {yaw_deg:.0f}")])
+        self.refreshCtrl()
+        return ""
 
     # ---- feed
     def recv(self):
@@ -533,7 +576,10 @@ class Bridge(QObject):
         if s is None:
             self._top = {"base": {"text": "Link process stopped" if self.msgs.rows else "Starting", "state": BAD if self.msgs.rows else OFF, "on": False},
                          "radio": {"text": "--", "state": OFF, "on": False}, "rtcm": {"text": "--", "state": OFF},
-                         "anyOn": False, "session": "", "n": 0, "qgc": "", "params": "",
+                         "lora": {"text": self._ctrl["text"], "state": self._ctrl["state"], "on": self._ctrl["on"],
+                                  "port": self._ctrl["port"]},
+                         "anyOn": self._ctrl["on"], "allOn": False, "source": self.cfg["source"],
+                         "session": "", "n": 0, "qgc": "", "params": "",
                          "status": {"text": "Link process stopped" if self.msgs.rows else "Starting", "state": BAD if self.msgs.rows else OFF}}
             for dr in self._drones:
                 dr.set(self.fmt(dr.i, None, {}, None))
@@ -601,7 +647,11 @@ class Bridge(QObject):
                      "latmax": f"{t['latmax']:.0f} ms" if t["latmax"] is not None else "--",
                      "crc": str(t["crc"]), "dropped": str(t["dropped"]), "unsent": str(t["unsent"]),
                      "pos": "%.7f, %.7f   %.2f m" % t["pos"] if t["pos"] else "--", "txage": agetxt(age(t["last_tx"]))},
-            "anyOn": b["state"] != "off" or r["state"] != "off", "session": s["session"],
+            "lora": {"state": self._ctrl["state"], "text": self._ctrl["text"], "on": self._ctrl["on"],
+                     "port": self._ctrl["port"]},
+            "anyOn": b["state"] != "off" or r["state"] != "off" or self._ctrl["on"],
+            "allOn": b["state"] != "off" and r["state"] != "off" and self._ctrl["on"],
+            "source": self.cfg["source"], "session": s["session"],
             "qgc": "Not connected" if not q["t"] or age(q["t"]) > 5 else f"Connected, {q['sent']} sent to the drones, {q['refused']} refused" if c["qgc"] else "Connected, only looks",
             "params": ",  ".join(f"{c['names'][i - 1]} {'all ' + str(n) if ok else f'{n} of {of}'}" for i, (n, of, ok) in sorted(q.get("params", {}).items()))}
         self.awake(self._top["anyOn"])
@@ -723,18 +773,82 @@ class Bridge(QObject):
     # ---- actions
     @Slot(str)
     def toggle(self, which):
+        """One link on or off: "base", "radio" or "lora"."""
         on = self._top[which]["on"]
         if on and which == "radio":
             self.flight.clear()             # flight times count from the next connect
-        self.send("disconnect", [which]) if on else self.send("connect", dict(self.cfg), [which])
+        if which == "lora":
+            self.lora.disconnect() if on else self.lora.connect()
+            self.refreshCtrl()
+            return self.refresh()
+        self.send("disconnect", [which]) if on else self.send("connect", config.effective(self.cfg), [which])
 
     @Slot()
     def connectAll(self):
-        if self._top["anyOn"]:
+        """The top bar's one button: the base station, the base radio and the LoRa receiver.
+
+        It only ever adds: while any of the three is missing it connects those and leaves the
+        others as they are, so pressing it again after one failed does not drop the ones that
+        work. Once all three are engaged it becomes Disconnect and lets go of all three.
+
+        Wi-Fi is not in here. It has its own button (wifiToggle), because the Pis, the terminals,
+        the desktops and a deploy all go over it, and because it has to be up before a simulator
+        on another computer can be reached at all."""
+        if self._top["allOn"]:
             self.flight.clear()             # flight times count from the next connect
+            self.lora.disconnect()
             self.send("disconnect", ["base", "radio"])
         else:
-            self.send("connect", dict(self.cfg), ["base", "radio"])
+            want = [k for k in ("base", "radio") if not self._top[k]["on"]]
+            if want:
+                self.send("connect", config.effective(self.cfg), want)
+            if not self._top["lora"]["on"]:
+                self.lora.connect()
+        self.refreshCtrl()
+
+    @Slot()
+    def wifiToggle(self):
+        """Connect or disconnect the Wi-Fi interface the top bar shows. NetworkManager picks the
+        saved connection itself, so no network name or password is kept by this program (net.py)."""
+        w = self._wifi
+        dev = w.get("dev") or w.get("chosen") or ""
+        if not dev:
+            return self.msgs.add([(time.time(), "GCS", 4, "No network interface to connect: choose one first")])
+        self.fsend("wifi", dev, "down" if w.get("ip") else "up")
+
+    @Slot(str, str)
+    def setWifiFor(self, which, name):
+        """One of the top bar's two network dropdowns: the base station's network, or the drones'.
+        The name is a saved NetworkManager profile, so no password passes through here. Choosing a
+        network also brings it up, on an interface that has no address; "" only clears the choice
+        and takes that network down."""
+        key = {"base": "wifi_base", "drones": "wifi_drones"}.get(which)
+        if key is None:
+            return
+        was = self.cfg[key]
+        if name == was:
+            return
+        self.keep(key, name)
+        self.cfgChanged.emit()
+        if name:
+            self.fsend("wifi", name, "profile")
+        elif was:
+            self.fsend("wifi", was, "off")
+
+    @Slot(str)
+    def setSource(self, src):
+        """Real hardware, or a simulator's mock links. Not while anything is connected: the links
+        would then be half on one and half on the other."""
+        if src not in ("real", "sim") or src == self.cfg["source"]:
+            return
+        if self._top["anyOn"]:
+            return self.msgs.add([(time.time(), "GCS", 4,
+                                   "Disconnect before changing between real hardware and the simulator")])
+        self.keep("source", src)
+        self.cfgChanged.emit()
+        self.ctrlChanged.emit()         # the team panel is offered for a simulator alone
+        self.send("config", config.effective(self.cfg))
+        self.refresh()
 
     @Slot("QVariantMap", result=str)
     def saveCfg(self, m):
@@ -747,8 +861,12 @@ class Bridge(QObject):
                 c[k] = list(v) if t is list else t(v.strip() if isinstance(v, str) else v)
             if not c["base_host"]:
                 return "Host address is empty"
-            if not 0 < c["base_port"] < 65536 or not 0 < c["mirror_port"] < 65536:
+            if not all(0 < c[k] < 65536 for k in ("base_port", "mirror_port", "sim_radio_port", "sim_lora_port", "sim_base_port")):
                 return "Port must be 1 to 65535"
+            if c["source"] not in ("real", "sim"):
+                return "Connect to must be real hardware or the simulator"
+            if c["source"] == "sim" and not c["sim_host"].strip():
+                return "The simulator's address is empty"
             if not 200 <= c["wire_limit"] <= 5000:
                 return "Radio limit must be 200 to 5000 B/s"
             if c["link_warn"] >= c["link_lost"]:
@@ -764,8 +882,8 @@ class Bridge(QObject):
             return "One of the numbers is not valid"
         except OSError as e:
             return f"Could not save: {e.strerror}"
-        link_keys = ("base_host", "base_port", "mountpoint", "username", "password")
-        radio_keys = ("radio_port", "baud")
+        link_keys = ("base_host", "base_port", "mountpoint", "username", "password", "source", "sim_host", "sim_base_port")
+        radio_keys = ("radio_port", "baud", "source", "sim_host", "sim_radio_port")
         again = []
         if self._top["base"].get("on") and any(c[k] != self.cfg[k] for k in link_keys):
             again.append("base")
@@ -773,9 +891,9 @@ class Bridge(QObject):
             again.append("radio")
         self.cfg = c
         self.cfgChanged.emit()
-        self.send("config", dict(c))
+        self.send("config", config.effective(c))
         if again:
-            self.send("connect", dict(c), again)
+            self.send("connect", config.effective(c), again)
         self.refresh()
         return ""
 
@@ -807,6 +925,9 @@ class Bridge(QObject):
     top = Property("QVariantMap", lambda s: s._top, notify=topChanged)
     rtcmRows = Property("QVariantList", lambda s: s._rtcm, notify=rtcmChanged)
     conf = Property("QVariantMap", lambda s: s.cfg, notify=cfgChanged)
+    # Why the Control page's team panel is off, "" when it is on. One source of truth: the
+    # slots refuse for the same reason, so a stale button cannot send anything.
+    teamWhy = Property(str, lambda s: s.team_ok(), notify=ctrlChanged)
     ports = Property("QVariantList", lambda s: s._ports, notify=portsChanged)
     drones = Property("QVariantList", lambda s: s._drones, constant=True)
     terms = Property(QObject, lambda s: s._terms, constant=True)
@@ -823,6 +944,7 @@ class Bridge(QObject):
     fleetDir = Property(str, lambda s: s.fdir, notify=fleetChanged)
     fleetConf = Property(str, lambda s: s.fconf, notify=fleetChanged)
     wifi = Property("QVariantMap", lambda s: s._wifi, notify=wifiChanged)
+    wifiName = Property(str, lambda s: net.CASTOR, constant=True)
     ctrl = Property("QVariantMap", lambda s: s._ctrl, notify=ctrlChanged)
     fleetKey = Property(str, lambda s: s.fkey, notify=fleetChanged)
     fleetReleases = Property("QVariantList", lambda s: s._rels, notify=fleetDeployChanged)
@@ -864,8 +986,15 @@ def main():
         bridge.send("quit")
         proc.join(3)
         sys.exit(1)
+    if bridge.cfg["wifi_connect"]:
+        # The two networks chosen in the top bar, drones first: each goes onto a Wi-Fi interface
+        # that has no address, so neither can drop the network this laptop is already reached on.
+        for key in ("wifi_drones", "wifi_base"):
+            if bridge.cfg[key]:
+                bridge.fsend("wifi", bridge.cfg[key], "profile")
     if bridge.cfg["autoconnect"]:
-        bridge.send("connect", dict(bridge.cfg), ["base", "radio"])
+        bridge.send("connect", config.effective(bridge.cfg), ["base", "radio"])
+        bridge.lora.connect()
     shot = os.environ.get("SWARMGCS_SHOT")          # "file:page:seconds" for automated screenshots
     if shot:
         path, page, sec = shot.rsplit(":", 2)

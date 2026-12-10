@@ -260,7 +260,7 @@ def test_setup_page(tmp_path, monkeypatch):
     L = link.Link(dict(w.g.cfg, param_dir=str(tmp_path)), class_())
     try:
         page = next(i for i in w.items_all() if i.property("cat") is not None and i.metaObject().className().startswith("Setup"))
-        w.w.setProperty("page", 2); page.setProperty("cat", 5)
+        w.w.setProperty("page", 7); page.setProperty("cat", 6)        # Setup (last in the rail) -> Program, last in its list
         s = L.snapshot(); s["qgc"] = {"t": time.monotonic(), "sent": 104, "refused": 3, "params": {1: (970, 970, True), 2: (412, 969, False)}}
         w.pipes[0][1].send(s); w.until(lambda: w.g.top["qgc"] == "Connected, only looks")
         assert w.g.saveCfg({"qgc": 2}) == ""; w.pipes[0][1].send(dict(s, msgs=[])); w.until(lambda: w.g.top["qgc"] == "Connected, 104 sent to the drones, 3 refused")
