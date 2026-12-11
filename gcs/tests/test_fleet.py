@@ -535,3 +535,13 @@ def test_fleet_log_filter():
     m.src, m.level, m.find = "", "warn", "gate"; m.reset(rows); assert [r[4] for r in m.rows] == ["gate stale"]
     m.add([("5", "10:00:05", "system", "WARN", "gate stale again"), ("6", "10:00:06", "system", "INFO", "gate ok")])
     assert m.rowCount() == 2
+
+
+def test_the_team_from_the_setup_sets_robot_yaml_and_the_payload_id(monkeypatch):
+    """team.py's team: robot.yaml's team part follows the setup's IDs, and no Pi takes the payload FC's ID."""
+    monkeypatch.setattr(fleet, "TEAM_IDS", (1, 2, 4, 5))
+    monkeypatch.setattr(fleet, "PAYLOAD", 9)
+    y = fleet.robot_yaml(fleet.normalize({"name": "drone4", "role": "drone", "slot": 4}), "rpi5")
+    assert "  size: 4 " in y and "  index: 2 " in y
+    assert fleet.check_host({"name": "drone9", "role": "drone", "slot": "9"}, [])[1] == "Number 9 is the payload's flight controller"
+    assert fleet.check_host({"name": "drone4", "role": "drone", "slot": "4"}, [])[1] == ""

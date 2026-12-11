@@ -27,7 +27,8 @@
 #                           the same thing inside and outside the container.
 #   CASTOR_REPO             a castor-main checkout, mounted read-only at the same path when
 #                           it exists (default: the one around this checkout, else
-#                           ~/development/castor-main)
+#                           ~/development/castor-main). Its setups/ACTIVE lays out the
+#                           drone cards (gcs/swarmgcs/team.py)
 set -euo pipefail
 
 NAME=castor-dashboard

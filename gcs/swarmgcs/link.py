@@ -21,7 +21,7 @@ from . import config, params, qgc, rtcm
 from . import port as port_mod
 from .px4 import mav, Events, mode_name, FIX, LANDED
 
-NDRONES = 4
+LEGACY_SLOTS = (1, 2, 3, 4)       # without a team from app.py (team.py): drones 1-3, the payload FC at 4
 now = time.monotonic
 
 
@@ -81,7 +81,8 @@ class Link:
         self.events = Events()
         self.out_msgs = []
         self.logq = queue.Queue(20000)
-        self.drones = {i: self._blank() for i in range(1, NDRONES + 1)}
+        self.slots = tuple(cfg.get("slots") or LEGACY_SLOTS)      # the team's MAVLink IDs (team.py)
+        self.drones = {i: self._blank() for i in self.slots}
         self.seqs = {}
         self.base = {"state": "off", "detail": "", "since": now()}
         self.radio = {"state": "off", "detail": "", "port": "", "txbuf": None,
@@ -92,7 +93,7 @@ class Link:
         self.mirror.setblocking(False)
         self.ask = collections.deque()                  # messages of QGroundControl that wait for the radio
         self.qgc = {"t": 0, "sent": 0, "refused": 0}
-        self.params = params.Params(cfg.get("param_dir") or config.PARAMS, range(1, NDRONES + 1))
+        self.params = params.Params(cfg.get("param_dir") or config.PARAMS, self.slots)
         self.session = ""
 
     @staticmethod

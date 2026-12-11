@@ -55,7 +55,7 @@ ApplicationWindow {
             Rectangle { width: 1; height: 22; anchors.verticalCenter: parent.verticalCenter; color: T.line }
             Indicator { icon: "fly"; title: "Drones"; text: (w.t.n || 0) + " connected"; state_: w.t.n ? "norm" : "off"
                 tip: "Drones heard on the radio. Click for each one's mode and fix"
-                rows: [0, 1, 2, 3].map(i => [gcs.drones[i].d.name, gcs.drones[i].d.seen ? gcs.drones[i].d.mode + ", " + gcs.drones[i].d.gps : "No link"]) }
+                rows: gcs.drones.map(x => [x.d.name, x.d.seen ? x.d.mode + ", " + x.d.gps : "No link"]) }
             Indicator { icon: "base"; title: "Base station"; text: w.t.base.state === "good" ? "Base" : w.t.base.on ? "Waiting" : "Off"; state_: w.t.base.state
                 tip: "The RTK base this laptop reads corrections from (NTRIP or a plain TCP server)"
                 rows: [["Status", w.t.base.text], ["Position", w.t.rtcm.pos]]; action: w.t.base.on ? "Disconnect" : "Connect"; onAct: gcs.toggle("base") }

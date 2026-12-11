@@ -129,7 +129,7 @@ A Pi changes only when you press one of these.
 Pi user's password, which goes to `sudo` and is not stored) runs
 `gcs/swarmgcs/pi/setup` on the Pi: Docker Engine if missing (needs internet once),
 the docker and dialout groups, `/etc/castor/robot.yaml` written from the naming
-convention (drone N: id N, namespace `droneN`, team slot N-1; the FC link off), `stack.env`, `/var/lib/castor/{models,releases}` and
+convention (drone N: id N, namespace `droneN`, team size and slot from the team below; the FC link off), `stack.env`, `/var/lib/castor/{setup,models,releases}` (an empty `setup` folder: a setup exported there overrides the release's) and
 `castor-stack.service`, which starts the deployed release at boot and never pulls. It also
 writes the rule for Restart and Shut down, and installs a VNC server for the Desktop page
 if the Pi has a desktop but none (needs internet once). On
@@ -145,9 +145,18 @@ choose to replace it (a dated backup stays). `fleet.json` may set `id`, `namespa
 castor-main's `components/<c>/VERSION`: 1.0.1 to 1.0.2 is a bug fix, 1.0.1 to 1.1.0 a
 feature, 1.0.1 to 2.0.0 a major release. A published version never changes.
 
+**The team.** The drone cards, their MAVLink IDs and the payload FC's ID come from the
+castor-main setup (castor-main `setups/README.md`), read when the dashboard starts. If the
+dashboard runs inside a castor-main checkout (`run_dashboard.sh` finds and mounts it), the
+checkout's `setups/ACTIVE` decides; otherwise the setup of the newest release made on this
+laptop; otherwise drones 1 to 3 and the payload FC at 4. Setup's Team row says which one, and
+the log says so at start. A setup gives drones IDs 1 to 8 and the payload FC ID 9, so the
+payload FC's `SYSID_THISMAV` must be 9 before it shows on its card.
+
 **A release** is one castor-main commit on main: the version of each component at that
-commit and the zenoh bridge, each image by digest, the stack's compose file and the Pi
-scripts. The strip under the cards lists them by date and versions. The dashboard makes
+commit, `castor-setup` (the setup and its policy, when the commit has `setups/`) and the
+zenoh bridge, each image by digest, the stack's compose file, the setup's `setup.yaml` and
+the Pi scripts. The strip under the cards lists them by date and versions. The dashboard makes
 `~/.castor/releases/castor-release-<rev>.tar.gz` the first time you use a release: a
 list of a few KB, with no image in it.
 

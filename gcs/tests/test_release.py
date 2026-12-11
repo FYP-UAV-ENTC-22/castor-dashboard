@@ -137,3 +137,44 @@ def test_make_refuses_unknown_image(tmp_path):
 def sha_ok(d):
     assert d.startswith("sha256:") and len(d) == 71
     return d
+
+
+SETUP_YAML = """schema: 1
+name: s500-disc-3m
+status: legacy
+team:
+  drones: 3
+  ids: [1, 2, 3]
+  payload_fc_id: 9
+"""
+
+
+class SetupRegistry(FakeRegistry):
+    def info(self, repo, ref):
+        out = super().info(repo, ref)
+        return dict(out, setup="s500-disc-3m", policy="v1") if repo == release.SETUP else out
+
+
+def test_release_with_the_setup_image(tmp_path):
+    """Since castor-main has setups/, its compose file names castor-setup: the release pins it and keeps setup.yaml."""
+    compose = COMPOSE.replace("  zenoh-bridge:\n", "  setup:\n    image: ${CASTOR_REGISTRY:-ghcr.io/fyp-uav-entc-22}/castor-setup:${CASTOR_TAG:-main}\n"
+                              "    restart: \"no\"\n\n  zenoh-bridge:\n")
+    rev = "c" * 40
+    m = release.make(rev, "", "2026-12-11T10:00:00Z", reg=SetupRegistry(), out=str(tmp_path), compose=compose, setup_yaml=SETUP_YAML)
+    assert m["images"][release.SETUP]["policy"] == "v1"
+    files = release.unpack("c" * 12, str(tmp_path))
+    assert files["setup.yaml"] == SETUP_YAML
+    assert f"  setup:\n    image: ${{CASTOR_REGISTRY:-ghcr.io/fyp-uav-entc-22}}/castor-setup@{m['digests']['castor-setup']}\n" in files["images.yml"]
+    assert release.versions(m)["setup"] == "1.0.0 (s500-disc-3m/v1)"
+    assert release.text(release.versions(m)).endswith("system 1.0.0  setup 1.0.0 (s500-disc-3m/v1)")
+    # switching one component on one Pi keeps the setup
+    d = release.derive(m, compose, "planning", {"digest": "sha256:" + "e" * 64, "version": "1.1.0"}, out=str(tmp_path))
+    assert release.unpack(d["id"], str(tmp_path))["setup.yaml"] == SETUP_YAML
+
+
+def test_setup_at_reads_the_active_setup(monkeypatch):
+    files = {"setups/ACTIVE": "s500-disc-3m\n", "setups/s500-disc-3m/setup.yaml": SETUP_YAML}
+    monkeypatch.setattr(release, "raw_at", lambda rev, path: files.get(path))
+    assert release.setup_at("c" * 40) == SETUP_YAML
+    files.clear()
+    assert release.setup_at("c" * 40) == ""
