@@ -15,7 +15,7 @@ from PySide6.QtGui import QFont, QGuiApplication, QIcon
 from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterType
 from PySide6.QtQuickControls2 import QQuickStyle
 
-from . import config, fleet, lora, net, qgcwin, rtcm, term, vnc
+from . import config, fleet, lora, net, qgcwin, rtcm, team, term, vnc
 from .fleet import RING, check_host, fleet_main
 from .link import link_main, radio_ports
 from .px4 import FIX
@@ -27,7 +27,8 @@ qmlRegisterType(vnc.View, "Castor", 1, 0, "DesktopView")
 now = time.monotonic
 GOOD, WARN, BAD, OFF, NORM = "good", "warn", "bad", "off", "norm"
 SEV = ["Emergency", "Alert", "Critical", "Error", "Warning", "Notice", "Info", "Debug"]
-COLORS = ["#4aa3df", "#e0a030", "#b58be0", "#59b89a"]
+# One per card, in the team's order (team.py): up to 8 drones and the payload FC
+COLORS = ["#4aa3df", "#e0a030", "#b58be0", "#59b89a", "#e07ab0", "#8fbf4a", "#c9b458", "#6c8ae0", "#d98559"]
 T_FAINT = "#666666"
 QGC_MAY = ["Nothing", "Questions", "Questions and parameters", "Also calibration and restart"]         # config "qgc", see qgc.py
 
@@ -133,9 +134,9 @@ class FleetLog(QAbstractListModel):
 class Drone(QObject):
     changed = Signal()
 
-    def __init__(self, i, parent):
+    def __init__(self, i, k, parent):
         super().__init__(parent)
-        self.i, self._d = i, {}
+        self.i, self.k, self._d = i, k, {}         # MAVLink ID, place on the team
 
     def set(self, d):
         if d != self._d:
@@ -144,7 +145,7 @@ class Drone(QObject):
 
     d = Property("QVariantMap", lambda s: s._d, notify=changed)
     sysid = Property(int, lambda s: s.i, constant=True)
-    color = Property(str, lambda s: COLORS[s.i - 1], constant=True)
+    color = Property(str, lambda s: COLORS[s.k % len(COLORS)], constant=True)
 
 
 class Bridge(QObject):
@@ -154,8 +155,10 @@ class Bridge(QObject):
     calmChanged, ctrlChanged = Signal(), Signal()
     spoken = ""
 
-    def __init__(self, conn, fconn=None):
+    def __init__(self, conn, fconn=None, lineup=None):
         super().__init__()
+        # The drones' and the payload FC's MAVLink IDs, from the setup (team.py); main() reads it once
+        self.lineup = lineup or team.LEGACY
         self.conn, self.s, self.cfg = conn, None, config.load()
         # fleet: host cards and logs from the fleet process (fleet.py), if it runs
         self.fconn, self._fleet, self._fsel, self.fdir, self.fkey = fconn, [], "", "", ""
@@ -180,9 +183,12 @@ class Bridge(QObject):
         self._qgc = qgcwin.Qgc(self, lambda: self.cfg["mirror_port"])
         self.ref = None
         self.inhibit = None
-        self._drones = [Drone(i, self) for i in range(1, 5)]
+        self._drones = [Drone(i, k, self) for k, i in enumerate(self.lineup.slots)]
         self.alerts = {}
         self.flight = {}            # sysid -> armed time this connection (flight_tick); cleared on Disconnect
+        # From Disconnect until the next connect: the link process may still report the radio on for a moment,
+        # and that refresh must not start the cleared flight times again
+        self.flight_hold = False
         self.nt = QSocketNotifier(conn.fileno(), QSocketNotifier.Read, self)
         self.nt.activated.connect(self.recv)
         self.tick = QTimer(self, interval=200)
@@ -294,7 +300,8 @@ class Bridge(QObject):
                     self._team = dict(m["team"], note=list(m["team"]["note"]))
                     self.fleetTeamChanged.emit()
                 if m["hosts"] is not None:
-                    self._fleet = [dict(h, color=COLORS[(h.get("slot") or 4) - 1] if 1 <= (h.get("slot") or 0) <= 4 else T_FAINT)
+                    slots = self.lineup.slots
+                    self._fleet = [dict(h, color=COLORS[slots.index(h.get("slot")) % len(COLORS)] if h.get("slot") in slots else T_FAINT)
                                    for h in m["hosts"]]
                     if self._fleet and self._fsel not in [h["name"] for h in self._fleet]:
                         self._fsel = self._fleet[0]["name"]         # the first one, or the selected one was removed
@@ -588,7 +595,7 @@ class Bridge(QObject):
         live = {i: d for i, d in s["drones"].items() if d["t"] and age(d["t"]) < c["link_lost"] and d["lat"] and age(d["t_pos"]) < c["link_lost"]}
         for dr in self._drones:
             d = s["drones"][dr.i]
-            if s["radio"]["state"] != "off":
+            if s["radio"]["state"] != "off" and not self.flight_hold:
                 self.flight_tick(dr.i, d)   # after Disconnect the last telemetry stays: not a new flight
             dr.set(self.fmt(dr.i, d, live, s["rtcm"]["pos"]))
             nm = c["names"][dr.i - 1]
@@ -656,7 +663,7 @@ class Bridge(QObject):
             "params": ",  ".join(f"{c['names'][i - 1]} {'all ' + str(n) if ok else f'{n} of {of}'}" for i, (n, of, ok) in sorted(q.get("params", {}).items()))}
         self.awake(self._top["anyOn"])
         n = sum(1 for d in s["drones"].values() if d["t"] and age(d["t"]) < c["link_lost"])
-        act = lambda k: [c["names"][i - 1] for i in range(1, 5) if self.alerts.get((i, k))]
+        act = lambda k: [c["names"][i - 1] for i in self.lineup.slots if self.alerts.get((i, k))]
         fs = [c["names"][i - 1] for i, d in s["drones"].items() if d["status"] in (5, 6) and d["t"] and age(d["t"]) < c["link_lost"]]
         crit = []
         for names, what in ((fs, "failsafe"), (act("bat"), "battery critical"), (act("link"), "link lost")):
@@ -775,8 +782,10 @@ class Bridge(QObject):
     def toggle(self, which):
         """One link on or off: "base", "radio" or "lora"."""
         on = self._top[which]["on"]
-        if on and which == "radio":
-            self.flight.clear()             # flight times count from the next connect
+        if which == "radio":
+            if on:
+                self.flight.clear()         # flight times count from the next connect
+            self.flight_hold = on
         if which == "lora":
             self.lora.disconnect() if on else self.lora.connect()
             self.refreshCtrl()
@@ -796,10 +805,13 @@ class Bridge(QObject):
         on another computer can be reached at all."""
         if self._top["allOn"]:
             self.flight.clear()             # flight times count from the next connect
+            self.flight_hold = True
             self.lora.disconnect()
             self.send("disconnect", ["base", "radio"])
         else:
             want = [k for k in ("base", "radio") if not self._top[k]["on"]]
+            if "radio" in want:
+                self.flight_hold = False
             if want:
                 self.send("connect", config.effective(self.cfg), want)
             if not self._top["lora"]["on"]:
@@ -925,6 +937,9 @@ class Bridge(QObject):
     top = Property("QVariantMap", lambda s: s._top, notify=topChanged)
     rtcmRows = Property("QVariantList", lambda s: s._rtcm, notify=rtcmChanged)
     conf = Property("QVariantMap", lambda s: s.cfg, notify=cfgChanged)
+    # Where the drone cards come from (team.py): the setup's name, its source, any setup that was skipped
+    lineupInfo = Property("QVariantMap", lambda s: {"text": s.lineup.text, "name": s.lineup.name, "source": s.lineup.source,
+                                                    "problems": list(s.lineup.problems), "payload": s.lineup.payload}, constant=True)
     # Why the Control page's team panel is off, "" when it is on. One source of truth: the
     # slots refuse for the same reason, so a stale button cannot send anything.
     teamWhy = Property(str, lambda s: s.team_ok(), notify=ctrlChanged)
@@ -964,11 +979,14 @@ for _b, _n in ((1070, "GPS"), (1080, "GLONASS"), (1090, "Galileo"), (1100, "SBAS
 def main():
     ctx = mp.get_context("spawn")
     conn, child = ctx.Pipe()
-    proc = ctx.Process(target=link_main, args=(config.load(), child), name="swarmgcs-link")
+    lineup = team.load()           # the setup's team, once: all three processes lay it out the same way
+    fleet.PAYLOAD, fleet.TEAM_IDS = lineup.payload, lineup.drones
+    proc = ctx.Process(target=link_main, args=(dict(config.load(), slots=list(lineup.slots)), child), name="swarmgcs-link")
     proc.start()
     child.close()
     fconn, fchild = ctx.Pipe()      # the fleet process: SSH status and logs of every Pi
-    fproc = ctx.Process(target=fleet_main, args=(fchild, config.load()["interface"]), name="swarmgcs-fleet", daemon=True)
+    fproc = ctx.Process(target=fleet_main, args=(fchild, config.load()["interface"], lineup.payload, list(lineup.drones)),
+                        name="swarmgcs-fleet", daemon=True)
     fproc.start()
     fchild.close()
     QQuickStyle.setStyle("Basic")
@@ -978,7 +996,9 @@ def main():
     f = QFont("Open Sans")
     f.setPixelSize(12)
     app.setFont(f)
-    bridge = Bridge(conn, fconn)
+    bridge = Bridge(conn, fconn, lineup)
+    bridge.msgs.add([(time.time(), "GCS", 6, f"Team: {lineup.text}, drones {', '.join(map(str, lineup.drones))}, payload FC {lineup.payload}")]
+                    + [(time.time(), "GCS", 4, f"Setup skipped: {p}") for p in lineup.problems])
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("gcs", bridge)
     engine.load(QUrl.fromLocalFile(os.path.join(os.path.dirname(__file__), "qml", "Main.qml")))

@@ -5,10 +5,10 @@ Rectangle {
     id: p
     color: "#1c1c1c"; border.color: T.line; radius: 4; clip: true
     property bool withBase: false
-    property var trails: [[], [], [], []]
+    property var trails: gcs.drones.map(() => [])       // one per card: the team's drones and the payload FC
     Connections { target: gcs; function onTopChanged() { p.step() } }
     function step() {
-        for (let i = 0; i < 4; i++) { const d = gcs.drones[i].d; let t = trails[i]; if (!d.live) continue
+        for (let i = 0; i < gcs.drones.length; i++) { const d = gcs.drones[i].d; let t = trails[i]; if (!d.live) continue
             if (t.length && Math.hypot(t[t.length - 1][0] - d.x, t[t.length - 1][1] - d.y) > 25) t = trails[i] = []
             const q = t[t.length - 1]; if (!q || Math.hypot(q[0] - d.x, q[1] - d.y) > .1) { t.push([d.x, d.y]); if (t.length > 240) t.shift() } }
         if (visible) c.requestPaint() }
@@ -17,7 +17,7 @@ Rectangle {
         onWidthChanged: requestPaint(); onHeightChanged: requestPaint()
         onPaint: {
             const g = getContext("2d"), W = width, H = height; g.reset()
-            const L = []; for (let i = 0; i < 4; i++) { const d = gcs.drones[i].d; if (d.live) L.push([i, d]) }
+            const L = []; for (let i = 0; i < gcs.drones.length; i++) { const d = gcs.drones[i].d; if (d.live) L.push([i, d]) }
             const known = L.some(e => e[1].base_known)
             g.font = "11px 'Open Sans'"
             if (!L.length) { g.fillStyle = T.faint; g.textAlign = "center"; g.fillText("No drone position", W / 2, H / 2); return }
@@ -36,7 +36,7 @@ Rectangle {
             for (const [i, d] of L) { const col = gcs.drones[i].color, t = p.trails[i]
                 g.strokeStyle = col; g.globalAlpha = .45; g.lineWidth = 1.5; g.beginPath(); t.forEach((q, n) => n ? g.lineTo(X(q[0]), Y(q[1])) : g.moveTo(X(q[0]), Y(q[1]))); g.stroke(); g.globalAlpha = 1
                 g.save(); g.translate(X(d.x), Y(d.y)); if (d.hdg >= 0) g.rotate(d.hdg * Math.PI / 180); g.fillStyle = col; g.beginPath(); g.moveTo(0, -11); g.lineTo(7, 8); g.lineTo(0, 4); g.lineTo(-7, 8); g.closePath(); g.fill(); g.restore()
-                g.fillStyle = T.text; g.textAlign = "left"; g.fillText(String(i + 1), X(d.x) + 11, Y(d.y) + 4) }
+                g.fillStyle = T.text; g.textAlign = "left"; g.fillText(String(gcs.drones[i].sysid), X(d.x) + 11, Y(d.y) + 4) }
             const px = st * k; g.strokeStyle = T.dim; g.lineWidth = 1.5; g.beginPath(); g.moveTo(12, H - 14); g.lineTo(12 + px, H - 14); g.moveTo(12, H - 18); g.lineTo(12, H - 10); g.moveTo(12 + px, H - 18); g.lineTo(12 + px, H - 10); g.stroke()
             g.fillStyle = T.dim; g.textAlign = "left"; g.fillText(st + " m", 18 + px, H - 10); g.textAlign = "right"; g.fillText("N up", W - 10, H - 10)
         } }

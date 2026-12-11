@@ -12,7 +12,7 @@ DEFAULTS = {
     "radio_port": "auto", "baud": 57600, "heartbeat": True,
     "wire_limit": 1100,                 # B/s sent to the base radio (bench limit ~1150)
     "rtcm_drop": [],                    # RTCM ids not sent
-    "names": ["Drone 1", "Drone 2", "Drone 3", "Drone 4"],
+    "names": [f"Drone {i}" for i in range(1, 9)] + ["Payload"],     # by MAVLink ID: drones 1-8, the payload FC 9
     "batt_warn": 14.4, "batt_crit": 14.0, "link_warn": 3.0, "link_lost": 8.0, "rtcm_warn": 3.0,
     "qgc": 0,                           # what QGroundControl may send to the drones (qgc.py)
     "mirror": True, "mirror_port": 14550, "voice_level": 2, "voice_volume": 70, "autoconnect": True,
@@ -42,6 +42,8 @@ def load(path=PATH):
         c.update({k: v for k, v in json.load(open(path)).items() if k in DEFAULTS})
     except (OSError, ValueError):
         pass
+    names = [str(n) for n in c["names"]] if isinstance(c["names"], list) else []
+    c["names"] = names[:9] + DEFAULTS["names"][len(names):]       # names saved for 4 IDs keep theirs
     if STATE and not os.path.abspath(str(c["log_dir"])).startswith(os.path.abspath(STATE) + os.sep):
         c["log_dir"] = DEFAULTS["log_dir"]      # a native path is not mounted in the container
     return c

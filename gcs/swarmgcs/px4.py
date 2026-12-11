@@ -73,7 +73,7 @@ FIX = {0: "No GPS", 1: "No fix", 2: "2D", 3: "3D", 4: "DGPS", 5: "RTK Float", 6:
 LANDED = {0: "--", 1: "On ground", 2: "In air", 3: "Takeoff", 4: "Landing"}
 
 
-# ArduCopter (drone 4, the payload carrier): custom_mode is the mode number itself.
+# ArduCopter (the payload's FC: ID 9 in every setup, 4 before setups): custom_mode is the mode number itself.
 COPTER = {0: "Stabilize", 1: "Acro", 2: "Alt Hold", 3: "Auto", 4: "Guided", 5: "Loiter", 6: "RTL", 7: "Circle",
           9: "Land", 11: "Drift", 13: "Sport", 14: "Flip", 15: "AutoTune", 16: "PosHold", 17: "Brake", 18: "Throw",
           19: "Avoid ADSB", 20: "Guided NoGPS", 21: "Smart RTL", 22: "FlowHold", 23: "Follow", 24: "ZigZag",

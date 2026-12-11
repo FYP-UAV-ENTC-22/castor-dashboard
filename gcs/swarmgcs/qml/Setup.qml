@@ -95,8 +95,16 @@ Item {
                 Item { Layout.fillHeight: true } }
             ColumnLayout { spacing: 18; Layout.alignment: Qt.AlignTop
                 Section { title: "Names"
-                    Repeater { model: 4; SRow { required property int index; label: "ID " + (index + 1); last: index === 3
-                        Fact { key: "names"; index: parent.parent.index; tip: "What the drone with this MAVLink ID is called everywhere in the dashboard" } } } }
+                    // One row per card: the setup's drones and its payload FC (team.py), named by MAVLink ID
+                    Repeater { model: gcs.drones; SRow { required property int index; required property var modelData
+                        label: "ID " + modelData.sysid + (modelData.sysid === gcs.lineupInfo.payload ? " (payload)" : ""); last: index === gcs.drones.length - 1
+                        Fact { key: "names"; index: parent.parent.modelData.sysid - 1; tip: "What the drone with this MAVLink ID is called everywhere in the dashboard" } } } }
+                Section { title: "Team"
+                    SRow { label: "From"; last: true; note: gcs.lineupInfo.problems.length ? "Skipped: " + gcs.lineupInfo.problems.join("; ") : ""
+                        Text { text: gcs.lineupInfo.text; color: T.text; wrapMode: Text.Wrap; width: Math.min(implicitWidth, 260)
+                            ToolTip.visible: tm.containsMouse; ToolTip.delay: T.tipWait
+                            ToolTip.text: "The cards follow the castor-main setup: the checkout this dashboard runs in, else the newest release made on this laptop. Read at start"
+                            MouseArea { id: tm; anchors.fill: parent; hoverEnabled: true } } } }
                 Item { Layout.fillHeight: true } }
             ColumnLayout { spacing: 18; Layout.alignment: Qt.AlignTop
                 Section { title: "Program"

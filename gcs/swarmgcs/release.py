@@ -9,6 +9,11 @@ stack's compose file at R, and this dashboard's Pi scripts. It is kept as
 /var/lib/castor/releases/<R12>/, where castor-update deploys it. The window names a release by its
 versions, never by R.
 
+Since castor-main has setups/ (castor-main setups/README.md), the compose file also names castor-setup: the
+image with the setups/ACTIVE setup and its policy, pinned by digest like the components. Such a release also
+keeps that setup's setup.yaml (the team: drone count, MAVLink IDs, the payload FC's ID), read from GitHub at R,
+so the window can lay out its drones from it without a castor-main checkout (team.py).
+
 Switching one component on one Pi makes a release too (derive): the Pi's own, with one image
 exchanged, under the id <R12>-<6 hex of its digests>.
 
@@ -38,6 +43,7 @@ ORG = "fyp-uav-entc-22"
 REPO = "FYP-UAV-ENTC-22/castor-main"
 COMPOSE = "docker/docker-compose.prod.yml"
 COMPONENTS = ("vehicle", "localization", "planning", "system")
+SETUP = "castor-setup"      # the setup image (castor-main setups/); in releases from revisions that have it
 ZENOH = "zenoh-bridge-ros2dds"
 PI = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pi")
 UA = {"User-Agent": "castor-dashboard"}
@@ -46,6 +52,7 @@ MANIFESTS = ", ".join(("application/vnd.oci.image.index.v1+json", "application/v
 
 
 L_VERSION, L_REVISION, L_INTERFACES = "org.opencontainers.image.version", "org.opencontainers.image.revision", "org.castor.interfaces"
+L_SETUP, L_POLICY = "org.castor.setup", "org.castor.policy"          # castor-setup only: the setup and policy it carries
 VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
 
@@ -60,8 +67,8 @@ def order(v):
 
 
 def text(versions):
-    """How the window names a release: its components' versions."""
-    return "  ".join(f"{c} {versions[c]}" for c in COMPONENTS if versions.get(c))
+    """How the window names a release: its components' versions, and its setup's when it has one."""
+    return "  ".join(f"{c} {versions[c]}" for c in COMPONENTS + ("setup",) if versions.get(c))
 
 
 class Registry:
@@ -118,6 +125,8 @@ class Registry:
                 conf = json.load(r)
             lb = conf.get("config", {}).get("Labels") or {}
             out.update(version=number(lb.get(L_VERSION)), built_from=lb.get(L_REVISION, "")[:12], interfaces=lb.get(L_INTERFACES, ""))
+            if lb.get(L_SETUP):
+                out.update(setup=lb[L_SETUP], policy=lb.get(L_POLICY, ""))
         except (StopIteration, KeyError, ValueError):
             pass                # no arm64 build or no labels: the digest is all there is
         return out
@@ -161,17 +170,35 @@ class Index:
         os.replace(self.path + ".new", self.path)
 
 
+def raw_at(rev, path):
+    """A file of castor-main at a revision, None if it has no such file."""
+    try:
+        return fetch(f"https://raw.githubusercontent.com/{REPO}/{rev}/{path}")
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        return None
+
+
 def versions_at(rev):
-    """{component: version} from castor-main's VERSION files at a revision ({} before they existed)."""
+    """{component: version} from castor-main's VERSION files at a revision ({} before they existed), and
+    "setup": setups/VERSION once castor-main has setups/."""
     out = {}
     for c in COMPONENTS:
-        try:
-            out[c] = number(fetch(f"https://raw.githubusercontent.com/{REPO}/{rev}/components/{c}/VERSION").strip())
-        except urllib.error.HTTPError as e:
-            if e.code != 404:
-                raise
+        v = raw_at(rev, f"components/{c}/VERSION")
+        if v is None:
             return {}
+        out[c] = number(v.strip())
+    v = raw_at(rev, "setups/VERSION")
+    if v and number(v.strip()):
+        out["setup"] = number(v.strip())
     return out
+
+
+def setup_at(rev):
+    """setup.yaml of the setup castor-main's setups/ACTIVE names at a revision, "" before setups/."""
+    name = (raw_at(rev, "setups/ACTIVE") or "").strip()
+    return (raw_at(rev, f"setups/{name}/setup.yaml") or "") if re.fullmatch(r"[a-z0-9][a-z0-9-]*", name) else ""
 
 
 def online(reg=None, index=None, n=40, per=8):
@@ -233,8 +260,14 @@ def release_env(meta):
 
 
 def versions(meta):
-    """{component: version} of a release's metadata ("" for an image from before versions)."""
-    return {c: number((meta.get("images", {}).get(f"castor-{c}") or {}).get("version")) for c in COMPONENTS}
+    """{component: version} of a release's metadata ("" for an image from before versions), and "setup":
+    castor-setup's version with the setup and policy it carries, when the release has it."""
+    out = {c: number((meta.get("images", {}).get(f"castor-{c}") or {}).get("version")) for c in COMPONENTS}
+    st = meta.get("images", {}).get(SETUP)
+    if st:
+        what = "/".join(x for x in (st.get("setup"), st.get("policy")) if x)
+        out["setup"] = " ".join(x for x in (number(st.get("version")), f"({what})" if what else "") if x)
+    return out
 
 
 def write(meta, compose, out=DIR):
@@ -246,22 +279,29 @@ def write(meta, compose, out=DIR):
         raise ValueError(f"the compose file at {meta['rev'][:12]} uses images this release does not know: {', '.join(unknown)}")
     files = {"release.json": json.dumps(meta, indent=1) + "\n", "release.env": release_env(meta),
              "images.yml": images_override(meta, services), "docker-compose.yml": compose, **scripts()}
+    if meta.get("setup_yaml"):
+        files["setup.yaml"] = meta["setup_yaml"]       # the team of this release's setup (team.py)
     os.makedirs(out, exist_ok=True)
     pack(bundle_path(meta["id"], out), meta["id"], files)
     return meta
 
 
-def make(rev, title="", date="", reg=None, out=DIR, compose=None):
-    """Build the release of castor-main revision rev (full sha) and return its metadata."""
+def make(rev, title="", date="", reg=None, out=DIR, compose=None, setup_yaml=None):
+    """Build the release of castor-main revision rev (full sha) and return its metadata. setup_yaml: the
+    setup's setup.yaml (default: read from GitHub at rev when the compose file names castor-setup)."""
     reg = reg or Registry()
     rid = rev[:12]
     compose = compose if compose is not None else fetch(f"https://raw.githubusercontent.com/{REPO}/{rev}/{COMPOSE}")
     zv = re.search(ZENOH + r":([\w.\-]+)", compose)
     images = {f"castor-{c}": reg.info(f"castor-{c}", f"sha-{rid}") for c in COMPONENTS}
+    if SETUP in service_images(compose).values():
+        images[SETUP] = reg.info(SETUP, f"sha-{rid}")
     if zv:
         images[ZENOH] = {"digest": reg.manifest(ZENOH, zv.group(1))[0], "version": zv.group(1)}
-    return write({"id": rid, "rev": rev, "title": title, "date": date, "made": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                  "images": images}, compose, out)
+    meta = {"id": rid, "rev": rev, "title": title, "date": date, "made": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "images": images}
+    if SETUP in images:
+        meta["setup_yaml"] = setup_yaml if setup_yaml is not None else setup_at(rev)
+    return write(meta, compose, out)
 
 
 def derive(meta, compose, component, image, out=DIR):

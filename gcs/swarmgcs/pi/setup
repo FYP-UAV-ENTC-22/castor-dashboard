@@ -16,7 +16,7 @@
 #   2. sets Docker's log driver to local (rotated) if /etc/docker/daemon.json does not exist
 #   3. adds NAME to the docker group (deploys need no sudo) and dialout (the read-only FC check)
 #   4. installs /etc/castor/robot.yaml (kept if it exists) and stack.env (kept if it exists)
-#   5. creates /run/castor (tmpfiles), /var/log/castor, /var/lib/castor/{models,releases}
+#   5. creates /run/castor (tmpfiles), /var/log/castor, /var/lib/castor/{setup,models,releases}
 #   6. installs castor-stack.service (enabled: starts the current release at boot, never
 #      pulls) and links /usr/local/bin/castor-update to the current release's script;
 #      removes the old checkout-based castor-update unit if present
@@ -133,9 +133,9 @@ fi
 say "Directories"
 echo "d /run/castor 0775 root docker -" > /etc/tmpfiles.d/castor.conf
 systemd-tmpfiles --create /etc/tmpfiles.d/castor.conf
-install -d -m 2775 -g docker /var/log/castor /var/lib/castor /var/lib/castor/models /var/lib/castor/releases
+install -d -m 2775 -g docker /var/log/castor /var/lib/castor /var/lib/castor/setup /var/lib/castor/models /var/lib/castor/releases
 chgrp docker /var/lib/castor /var/log/castor && chmod 2775 /var/lib/castor /var/log/castor
-echo "    /run/castor, /var/log/castor, /var/lib/castor/{models,releases} (group docker)"
+echo "    /run/castor, /var/log/castor, /var/lib/castor/{setup,models,releases} (group docker)"
 
 say "systemd"
 install -m 0644 "$DIR/castor-stack.service" /etc/systemd/system/castor-stack.service

@@ -81,7 +81,8 @@ VIA = ""            # the network interface that reaches the Pis; "": the kernel
 DEFAULT = [{"name": f"drone{i}", "slot": i, "role": "drone"} for i in (1, 2, 3)]
 COMPONENTS = release.COMPONENTS + ("zenoh-bridge",)
 ROLES = ("drone", "test")
-PAYLOAD = 4         # the MAV_SYS_ID of the payload's flight controller, which has no Pi: no Pi takes it
+PAYLOAD = 4         # the MAV_SYS_ID of the payload's flight controller, which has no Pi: no Pi takes it (team.py sets it)
+TEAM_IDS = (1, 2, 3)    # the drones' MAV_SYS_IDs in the team's order (team.py sets it): robot.yaml's team part
 
 
 def normalize(h):
@@ -425,8 +426,9 @@ def robot_yaml(h, hw):
     slot = h.get("slot") or 1
     rid = h.get("id", slot)
     ns = h.get("namespace", h["name"])
-    size = h.get("team_size", 3)
-    idx = h.get("team_index", slot - 1)
+    # The team part from the setup (team.py): its size, and this drone's place among its IDs
+    size = h.get("team_size", len(TEAM_IDS))
+    idx = h.get("team_index", TEAM_IDS.index(slot) if slot in TEAM_IDS else slot - 1)
     fc = "true" if h.get("fc") else "false"
     control = "\n  control: true          # the Pi may fly the drone (setpoints + mode commands to PX4)" if h.get("fc") and h.get("control") else ""
     # the name Set up gives the UART on GPIO 14/15 of a Pi 5 drone (its --uart condition)
@@ -1593,7 +1595,9 @@ class Fleet:
                 self.server.stop()
 
 
-def fleet_main(conn, via=""):
-    global VIA
+def fleet_main(conn, via="", payload=None, team_ids=None):
+    global VIA, PAYLOAD, TEAM_IDS
     VIA = via
+    PAYLOAD = PAYLOAD if payload is None else payload
+    TEAM_IDS = TEAM_IDS if team_ids is None else tuple(team_ids)
     Fleet(conn).run()
