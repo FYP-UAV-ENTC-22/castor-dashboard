@@ -26,9 +26,9 @@
 #      there is internet. It is not started: the dashboard starts it while somebody looks
 #   9. with --uart: the uart0 overlay (a dated backup of config.txt; applies after a reboot) and
 #      /dev/castor-fc, a udev name for that UART
-#  10. with --payload-time (drones): the payload ESP (192.168.4.1) as the only time server, polled every
-#      16-32 s, so all drones keep the ESP's clock (pose delays and zenoh need them to agree; real
-#      time does not matter)
+#  10. with --payload-time (drones): the payload ESP (192.168.4.1) as the time server, and a public one
+#      (time.cloudflare.com) when the ESP is not there (a phone's hotspot), polled every 16-32 s, so
+#      all drones on one network keep one clock (pose delays and zenoh need them to agree)
 #
 # Only steps 1 and 8 need internet, and only if something is missing: images come from the
 # dashboard's laptop. It does not pull images, start the stack, reboot, or talk to the
@@ -199,10 +199,12 @@ fi
 if [ "$PTIME" -eq 1 ]; then
     say "Time from the payload ESP"
     conf=/etc/systemd/timesyncd.conf.d/castor-esp.conf
-    want='# CASTOR: the payload ESP32 (castor-wifi) is the drones'"'"' clock. They must agree with it, not with UTC:
-# no fallback servers (they would disagree with it), polled often so a step on the ESP is followed fast.
+    want='# CASTOR: the payload ESP32 (castor-wifi, 192.168.4.1) is the drones'"'"' clock; on another network with
+# internet (a phone'"'"'s hotspot) a public server is. On one network every drone takes the same one, so they
+# agree; the ESP serves its FC'"'"'s GPS time once it has a fix, so the two agree with each other too.
+# Polled often so a step on the ESP is followed fast.
 [Time]
-NTP=192.168.4.1
+NTP=192.168.4.1 time.cloudflare.com
 FallbackNTP=
 PollIntervalMinSec=16
 PollIntervalMaxSec=32
@@ -217,7 +219,7 @@ PollIntervalMaxSec=32
         systemctl is-active -q "$other" 2>/dev/null && echo "warning: $other is running and sets the clock too: disable it so timesyncd follows the ESP" >&2
     done
     timedatectl set-ntp true 2>/dev/null || true
-    systemctl restart systemd-timesyncd && echo "    systemd-timesyncd follows 192.168.4.1" \
+    systemctl restart systemd-timesyncd && echo "    systemd-timesyncd follows 192.168.4.1, or time.cloudflare.com without the ESP" \
         || echo "warning: systemd-timesyncd is not there: the drone will not follow the ESP's clock" >&2
 fi
 say "Done"

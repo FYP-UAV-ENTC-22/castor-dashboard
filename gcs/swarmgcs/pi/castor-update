@@ -17,8 +17,9 @@
 #   --force    skip the update gate (recovering a broken stack over SSH)
 #
 # Refuses while the vehicle may be flying. The system container writes
-# /run/castor/update_gate every second; only a fresh "allow" (IDLE and disarmed,
-# or a bench Pi with fc.enabled: false) lets an update through. If no CASTOR
+# /run/castor/update_gate every second; only a fresh "allow" (IDLE and not armed: PX4
+# says disarmed, or its FC is silent and was not last heard armed; or a bench Pi with
+# fc.enabled: false) lets an update through. If no CASTOR
 # component is running at all there is nothing to disrupt, so no gate is needed.
 #
 # A Pi runs every container of the release. In releases made while the payload was to have
