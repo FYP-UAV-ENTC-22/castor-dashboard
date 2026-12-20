@@ -18,16 +18,9 @@ Status frame, little endian (payload ESP: main/lora_link.cpp), v1 and v2:
   bit1 stream session open, bit2 drone's report fresh, bit3 delay valid, bit4 RAPTOR report fresh),
   i8 Wi-Fi RSSI [dBm], u8 poses in the last second, u16 delay median, u16 p99, u16 max [0.1 ms,
   0xFFFF none], u16 time since the newest pose [ms]; v2: u8 RAPTOR state, u8 reason, u8 laps, u8 0.
-
-Status v3 (TEMPORARY, feat/flight-tests): v2 with a 12-byte head (9 u8 sequence number of the last flight-test
-command the ESP heard, 10 u16 datum id it holds, 0 none) and 24 bytes a drone: v2's 16, then the drone's flight
-test (castor_interfaces/FlightTestState): 16 u8 state (0xFF no report), 17 u8 reason, 18 u8 flags (bits 0-1 test,
-bit2 RAPTOR, bit3 report fresh, bit4 armed, bit5 map frame, bit6 settled), 19 u8 seq done, 20 u16 datum id,
-22 i8 height error [cm], 23 u8 height above take-off [0.1 m].
-
-Flight tests (TEMPORARY, feat/flight-tests): test_frame() and datum_frame() go up in the same listening
-windows as the team commands; the payload ESP passes them on as /team/test and /team/datum (castor-main
-castor_supervisor flight_test).
+v3, from the payload firmware of the removed flight tests (castor-payload feat/flight-tests): v2 with a
+  12-byte head and 24 bytes a drone. Only the v2 fields are read, so the panel keeps working until the
+  payload ESP is flashed from castor-payload main again.
 
 RAPTOR switch: right after every status frame (when the payload ESP is listening) this side sends
 "TX CB01<seq><mask>" to the receiver: every drone's switch (bit 0 = drone 1), always, also when all
@@ -51,10 +44,6 @@ SWITCH_MAGIC = 0xCB
 TEAM_MAGIC = 0xCC               # a team command up to the payload; simulator only, see team_frame()
 TEAM_CMDS = {"preflight": 1, "abort": 2, "reset": 3, "takeoff": 4, "land": 5, "goal": 6}
 TEAM_REPEAT = 3                 # how many listening windows one command is put into, against loss
-TEST_MAGIC, DATUM_MAGIC = 0xCD, 0xCE    # flight tests (feat/flight-tests)
-TEST_CMDS = {"start": 1, "hold": 2, "land": 3, "move": 4, "abort": 5}
-TEST_DIRS = {"forward": 1, "back": 2, "left": 3, "right": 4}
-DATUM_RESEND = 3.0              # s between datum frames while the ESP does not hold ours
 ESPRESSIF = 0x303A
 ALIVE = "ALIVE castor-lora-ground"
 STALE = 5.0             # s without a frame: the payload is not heard
@@ -64,13 +53,12 @@ P99_WARN, MAX_WARN = 20.0, 100.0    # ms
 
 
 def decode(data: bytes):
-    """A status frame (v1 or v2) as a dict, or None if it is not one."""
+    """A status frame (v1, v2 or v3) as a dict, or None if it is not one."""
     if len(data) < 6 or data[0] != MAGIC or data[1] not in VERSIONS:
         return None
     v2 = data[1] >= 2
-    v3 = data[1] >= 3
     seq, flags, n = struct.unpack_from("<HBB", data, 2)
-    head, size = (12, 24) if v3 else (9, 16) if v2 else (6, 12)
+    head, size = (12, 24) if data[1] == 3 else (9, 16) if v2 else (6, 12)
     if len(data) < head + size * n:
         return None
     drones = []
@@ -86,20 +74,12 @@ def decode(data: bytes):
         if v2 and f & 16:
             st, why, laps = struct.unpack_from("<BBB", data, o + 12)
             d["raptor"] = {"state": st, "reason": why, "laps": laps}
-        d["flight_test"] = None
-        if v3:
-            st, why, tf, done, did, zerr, h = struct.unpack_from("<BBBBHbB", data, o + 16)
-            if st != 0xFF and tf & 8:
-                d["flight_test"] = {"state": st, "reason": why, "test": tf & 3, "raptor": bool(tf & 4),
-                                    "armed": bool(tf & 16), "map": bool(tf & 32), "settled": bool(tf & 64),
-                                    "seq_done": done, "datum": did, "z_error_cm": zerr, "height": h / 10}
         drones.append(d)
     out = {"seq": seq, "stream": bool(flags & 1), "time_real": bool(flags & 2), "fc": bool(flags & 4),
            "test": bool(flags & 8), "enabled": bool(flags & 16), "armed": bool(flags & 32), "gps_time": bool(flags & 64),
            "drones": drones, "version": data[1], "switch_mask": None, "switch_fresh": False, "switch_seq": None}
     if v2:
         out.update(switch_mask=data[6], switch_fresh=bool(data[7] & 1), switch_seq=data[8])
-    out["test_seq"], out["datum"] = (data[9], struct.unpack_from("<H", data, 10)[0]) if v3 else (None, None)
     return out
 
 
@@ -130,66 +110,6 @@ def team_frame(seq, cmd, on=(), x=0.0, y=0.0, z=0.0, yaw_deg=0.0):
     i16 = lambda v: max(-32768, min(32767, int(round(v))))
     return struct.pack("<BBBBBhhhh", TEAM_MAGIC, 1, seq & 0xFF, TEAM_CMDS[cmd], mask_of(on),
                        i16(x * 100), i16(y * 100), i16(z * 100), i16(yaw_deg * 10))
-
-
-def test_frame(seq, cmd, on=(), test=0, mode=0, hold_s=0, direction="", dist_m=0.0):
-    """A flight-test command (TEMPORARY, feat/flight-tests). 8 bytes: 0xCD, version 1, seq, command (TEST_CMDS),
-    the drones in it (0 = every drone), then start: test, mode (0 Offboard, 1 RAPTOR), hover seconds; move:
-    direction (TEST_DIRS), 0, distance in tenths of a metre."""
-    a = b = c = 0
-    if cmd == "start":
-        a, b, c = test, mode, max(0, min(255, int(round(hold_s))))
-    elif cmd == "move":
-        a, c = TEST_DIRS[direction], max(0, min(255, int(round(dist_m * 10))))
-    return bytes([TEST_MAGIC, 1, seq & 0xFF, TEST_CMDS[cmd], mask_of(on), a, b, c])
-
-
-def datum_frame(datum_id, lat, lon, alt):
-    """The datum (the RTK base) for the drones' map frame (TEMPORARY, feat/flight-tests). 16 bytes: 0xCE,
-    version 1, u16 id, i32 latitude and longitude [1e-7 deg], i32 altitude [mm]."""
-    return struct.pack("<BBHiii", DATUM_MAGIC, 1, datum_id, int(round(lat * 1e7)), int(round(lon * 1e7)),
-                       int(round(alt * 1000)))
-
-
-def datum_id_of(lat, lon, alt):
-    """A short id for a datum: the same point always gets the same id, 1 to 0xFFFE."""
-    import zlib
-    v = zlib.crc32(struct.pack("<iii", int(round(lat * 1e7)), int(round(lon * 1e7)), int(round(alt * 100))))
-    return v % 0xFFFE + 1
-
-
-# castor_interfaces/FlightTestState (castor_supervisor/flight_test.hpp)
-T_STATES = ["Idle", "Refused", "Ready", "Arming", "Climbing", "Hovering", "Turning to drone 1", "Forming",
-            "Down to the level", "In formation", "Moving", "Holding", "Descending", "Landing", "Done", "Aborted"]
-T_REASONS = ["", "fc.control is off on the Pi", "no link to PX4", "no position from PX4", "no map frame (datum)",
-             "already armed", "not on the ground", "PX4 failsafe", "not every drone is ready", "a teammate refused",
-             "different datums", "ground heights disagree", "too close on the ground",
-             "paths to the triangle cross: drone 2 behind-left, drone 3 behind-right of drone 1",
-             "a teammate's clock is off", "PX4 did not arm in Offboard", "a teammate did not arm",
-             "PX4 left the mode (RC or QGC)", "a teammate stopped", "a teammate is silent", "two drones too close",
-             "drones at different heights", "far off its reference", "outside the geofence", "hold from the app",
-             "abort from the app", "land from the app", "test 2 needs drone 1", "not in this test"]
-T_GOOD = {4, 5, 6, 7, 8, 9, 10, 12, 13}     # flying as planned
-T_BAD = {1, 15}
-
-
-def test_row(d):
-    """The flight-test column for one drone: (state colour, words, height text)."""
-    t = d.get("flight_test")
-    if t is None:
-        return "off", ("No flight-test report (older release?)" if d["wifi"] else "--"), "--"
-    st = t["state"]
-    text = (f"Test {t['test']}: " if t["test"] else "") + (T_STATES[st] if st < len(T_STATES) else f"state {st}")
-    if t["reason"]:
-        text += ": " + (T_REASONS[t["reason"]] if t["reason"] < len(T_REASONS) else f"reason {t['reason']}")
-    if t["raptor"] and 5 <= st <= 11:          # RAPTOR mode flies only these; climb and descent are Offboard
-        text += " (RAPTOR mode)"
-    colour = "bad" if st in T_BAD else "warn" if st in (2, 3, 11) else "good" if st in T_GOOD else "off"
-    if st in (0, 1, 2):                         # not started: no take-off point yet
-        height = "--"
-    else:
-        height = f"{t['height']:.1f} m" + (f", {t['z_error_cm']:+d} cm" if st in T_GOOD or st == 11 else "")
-    return colour, text, height
 
 
 # castor_interfaces/RaptorState
@@ -298,9 +218,6 @@ class LoraLink(threading.Thread):
         self.switch_sent_t = 0.0
         self.team_seq, self.team_sent = 0, 0
         self.team_q = collections.deque()       # team command lines, one per listening window
-        self.test_seq = 0                       # flight tests (feat/flight-tests)
-        self.datum = None                       # (id, lat, lon, alt) to keep at the payload ESP
-        self.datum_sent_t = 0.0
 
     def set_raptor(self, num, on):
         with self.lock:
@@ -327,41 +244,6 @@ class LoraLink(threading.Thread):
             for _ in range(TEAM_REPEAT):
                 self.team_q.append(line)
         return True
-
-    def test(self, cmd, on=(), **kw):
-        """Queue a flight-test command (TEMPORARY, feat/flight-tests), like team(): TEAM_REPEAT copies, one per
-        listening window; the ESP and the drones ignore a sequence number they have already taken."""
-        if cmd not in TEST_CMDS:
-            return False
-        with self.lock:
-            self.test_seq = (self.test_seq + 1) & 0xFF
-            line = "TX " + test_frame(self.test_seq, cmd, on, **kw).hex() + "\n"
-            if cmd in ("hold", "abort"):            # safety first: ahead of anything queued
-                for _ in range(TEAM_REPEAT):
-                    self.team_q.appendleft(line)
-            else:
-                for _ in range(TEAM_REPEAT):
-                    self.team_q.append(line)
-        return True
-
-    def set_datum(self, lat, lon, alt):
-        """The datum to keep at the payload ESP: sent now, and again every DATUM_RESEND s while the ESP reports
-        another one. Returns its id."""
-        did = datum_id_of(lat, lon, alt)
-        with self.lock:
-            self.datum = (did, lat, lon, alt)
-            self.datum_sent_t = 0.0
-        return did
-
-    def datum_line(self, frame):
-        """The datum frame, when the ESP does not hold ours yet (one per listening window, every few seconds)."""
-        with self.lock:
-            if not self.datum or frame.get("datum") == self.datum[0] or frame.get("version", 0) < 3:
-                return ""
-            if time.time() - self.datum_sent_t < DATUM_RESEND:
-                return ""
-            self.datum_sent_t = time.time()
-            return "TX " + datum_frame(*self.datum).hex() + "\n"
 
     def team_line(self):
         """The next queued team command, or "" when none waits. One per listening window."""
@@ -470,7 +352,7 @@ class LoraLink(threading.Thread):
                     if f is not None and f["version"] >= 2:
                         try:            # answer at once: the payload listens until its next frame
                             s.write(self.switch_line().encode())
-                            team = self.team_line() or self.datum_line(f)
+                            team = self.team_line()
                             if team:
                                 s.write(team.encode())
                         except (serial.SerialException, OSError):
@@ -554,11 +436,6 @@ class LoraLink(threading.Thread):
         reaching = bool(f and heard and f["switch_fresh"] and f["switch_seq"] is not None
                         and (sent_seq - f["switch_seq"]) & 0xFF <= 3)
         for r, d in zip(rows, f["drones"] if f else []):
-            r["testS"], r["test"], r["height"] = test_row(d)
-            ft = d.get("flight_test")
-            r["datum"] = "" if not ft or not ft["datum"] else "launch" if ft["datum"] == 0xFFFF else f"{ft['datum']:04x}"
-            if f and not heard:
-                r["testS"] = "off"
             r["raptorOn"] = d["num"] in on
             r["raptorS"], r["raptor"] = raptor_row(d, d["num"] in on, reaching)
             if f and not heard:
@@ -580,7 +457,4 @@ class LoraLink(threading.Thread):
                 "fc": "" if f is None else ("Armed" if f["armed"] else "Disarmed") if f["fc"] else "Not heard",
                 "time": "" if f is None else ("GPS" if f["gps_time"] else "Real" if f["time_real"] else "ESP's own clock"),
                 "teamQueued": len(self.team_q), "teamSent": self.team_sent,
-                "testReady": bool(f and heard and f["version"] >= 3),
-                "datumEsp": "" if not f or not f.get("datum") else f"{f['datum']:04x}",
-                "datumOurs": "" if not self.datum else f"{self.datum[0]:04x}",
                 "drones": rows}
