@@ -249,82 +249,6 @@ class Bridge(QObject):
         self.refreshCtrl()
         return ""
 
-    # ---- flight tests (TEMPORARY, feat/flight-tests): castor-main castor_supervisor flight_test, through the
-    # payload's LoRa (0xCD, 0xCE). Unlike the team panel these go to real drones too: the payload ESP on the
-    # feat/flight-tests branch carries them.
-    def test_ok(self):
-        if not self._ctrl["on"]:
-            return "Connect first"
-        if self._ctrl["state"] != "good":
-            return "The payload is not heard yet"
-        if not self._ctrl.get("testReady"):
-            return "The payload ESP's firmware has no flight tests (flash castor-payload feat/flight-tests)"
-        return ""
-
-    def rtk_note(self):
-        """Drones not in RTK Fixed, by the telemetry radio, "" when all are (or nothing is known)."""
-        s = self.s
-        if not s:
-            return ""
-        bad = [self.cfg["names"][i] if i < len(self.cfg["names"]) else f"Drone {i + 1}"
-               for i, d in sorted(s["drones"].items()) if d.get("fix") is not None and d["fix"] != 6]
-        return ", ".join(bad)
-
-    @Slot(int, int, int, result=str)
-    def testStart(self, test, mode, hold_s):
-        """Control page: start flight test 1 or 2 on every drone. "" when it was sent, else why not."""
-        why = self.test_ok()
-        if why:
-            return why
-        if test not in (1, 2) or mode not in (0, 1) or not 0 <= hold_s <= 120:
-            return "Test 1 or 2, Offboard or RAPTOR, 0 to 120 s"
-        self.lora.test("start", (), test=test, mode=mode, hold_s=hold_s)
-        self.msgs.add([(time.time(), "GCS", 5, f"Flight test {test} started ({'RAPTOR' if mode else 'Offboard'})")])
-        self.refreshCtrl()
-        return ""
-
-    @Slot(str, result=str)
-    def testCommand(self, what):
-        """Control page: hold, land or abort the flight test. Hold and abort go ahead of anything queued."""
-        why = self.test_ok()
-        if why:
-            return why
-        if what not in ("hold", "land", "abort"):
-            return f"{what} is not a flight-test command"
-        self.lora.test(what)
-        self.msgs.add([(time.time(), "GCS", 4 if what != "land" else 5, f"Flight test: {what}")])
-        self.refreshCtrl()
-        return ""
-
-    @Slot(str, float, result=str)
-    def testMove(self, direction, dist):
-        """Control page, test 2: move the formation. "" when it was sent."""
-        why = self.test_ok()
-        if why:
-            return why
-        if direction not in lora.TEST_DIRS:
-            return "forward, back, left or right"
-        if not (math.isfinite(dist) and 0 < dist <= 20):
-            return "A move is 0.1 m to 20 m"
-        self.lora.test("move", (), direction=direction, dist_m=dist)
-        self.msgs.add([(time.time(), "GCS", 6, f"Flight test: move {direction} {dist:.1f} m")])
-        self.refreshCtrl()
-        return ""
-
-    @Slot(result=str)
-    def testDatum(self):
-        """Control page: the RTK base's position (RTCM 1005/1006) as the team's datum. "" when it was queued."""
-        why = self.test_ok()
-        if why:
-            return why
-        pos = self.s["rtcm"]["pos"] if self.s else None
-        if not pos:
-            return "No base position yet: the base must send RTCM 1005 or 1006"
-        did = self.lora.set_datum(*pos)
-        self.msgs.add([(time.time(), "GCS", 6, f"Datum {did:04x} from the base: {pos[0]:.7f} {pos[1]:.7f} {pos[2]:.2f} m")])
-        self.refreshCtrl()
-        return ""
-
     @Slot(float, float, float, float, result=str)
     def teamGoal(self, x, y, z, yaw_deg):
         """Control page: a payload goal in the world frame, metres and degrees. "" when it was sent."""
@@ -1019,8 +943,6 @@ class Bridge(QObject):
     # Why the Control page's team panel is off, "" when it is on. One source of truth: the
     # slots refuse for the same reason, so a stale button cannot send anything.
     teamWhy = Property(str, lambda s: s.team_ok(), notify=ctrlChanged)
-    testWhy = Property(str, lambda s: s.test_ok(), notify=ctrlChanged)        # flight tests (feat/flight-tests)
-    testRtk = Property(str, lambda s: s.rtk_note(), notify=ctrlChanged)
     ports = Property("QVariantList", lambda s: s._ports, notify=portsChanged)
     drones = Property("QVariantList", lambda s: s._drones, constant=True)
     terms = Property(QObject, lambda s: s._terms, constant=True)
